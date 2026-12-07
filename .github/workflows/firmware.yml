@@ -14,7 +14,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build ESP32 firmware
+        # Container steps skip the image's entrypoint, which is what puts idf.py on PATH.
+        shell: bash
         run: |
+          . "$IDF_PATH/export.sh"
           cd firmware
           idf.py build
           idf.py size
