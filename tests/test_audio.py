@@ -2,12 +2,13 @@ import io
 import math
 import struct
 import threading
+import time
 import wave
 
 import pytest
 
-from airhand import AudioClip, Dongle, HostUnavailable, Refused
-from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame, meta_byte
+from airhand import AudioClip, Dongle, DongleLost, HostUnavailable, Refused, _dongle
+from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame
 
 
 def _sine_pcm(freq_hz: float, sample_rate: int, duration_s: float, channels: int = 1) -> bytes:
@@ -127,9 +128,9 @@ def test_hid_commands_work_concurrently_during_audio_stream(plugged):
 
 def test_play_opens_and_restores_sco_and_resamples_to_hfp_rate(plugged):
     fake = plugged(hfp_state="connected", hfp_rate=16000)
-    clip_44k = AudioClip(_sine_pcm(440.0, 44100, 0.06, channels=2), sample_rate=44100, channels=2)
+    clip_44k = AudioClip(_sine_pcm(440.0, 44100, 0.04, channels=2), sample_rate=44100, channels=2)
     with Dongle(port=fake.port) as dongle:
-        dongle.play(clip_44k, wait=False)
+        dongle.play(clip_44k)
 
     assert ("audio", "sco", "on") in fake.commands
     assert ("audio", "sco", "off") in fake.commands
@@ -139,9 +140,9 @@ def test_play_opens_and_restores_sco_and_resamples_to_hfp_rate(plugged):
 
 def test_play_keeps_sco_open_when_already_active(plugged):
     fake = plugged(hfp_state="audio", hfp_rate=8000)
-    clip = AudioClip(_sine_pcm(440.0, 8000, 0.04, channels=1), sample_rate=8000, channels=1)
+    clip = AudioClip(_sine_pcm(440.0, 8000, 0.03, channels=1), sample_rate=8000, channels=1)
     with Dongle(port=fake.port) as dongle:
-        dongle.play(clip, wait=False)
+        dongle.play(clip)
 
     assert ("audio", "sco", "on") not in fake.commands
     assert ("audio", "sco", "off") not in fake.commands
@@ -161,6 +162,42 @@ def test_bad_audio_source_is_refused(plugged):
         dongle.record(0.05, source="bluetooth")
 
 
-def test_meta_byte_encodes_rate_and_channels():
-    assert meta_byte(16000, 1) == 0x01
-    assert meta_byte(44100, 2) == 0x15
+def test_stream_audio_raises_dongle_lost_when_unplugged(plugged):
+    fake = plugged(a2dp_state="streaming")
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="a2dp") as chunks:
+        threading.Timer(0.03, fake.unplug).start()
+        started = time.monotonic()
+        with pytest.raises(DongleLost):
+            next(chunks)
+        assert time.monotonic() - started < 1.0
+
+
+def test_record_raises_dongle_lost_when_unplugged(plugged):
+    fake = plugged(a2dp_state="streaming")
+    with Dongle(port=fake.port) as dongle:
+        threading.Timer(0.03, fake.unplug).start()
+        started = time.monotonic()
+        with pytest.raises(DongleLost):
+            dongle.record(5.0, source="a2dp", wait_for_audio_s=5.0)
+        assert time.monotonic() - started < 1.0
+
+
+def test_record_reports_host_and_firmware_drops(plugged, monkeypatch):
+    fake = plugged(a2dp_state="streaming")
+    monkeypatch.setattr(_dongle, "AUDIO_QUEUE_MAX", 2)
+    chunk = b"\x01\x02" * 160
+
+    with Dongle(port=fake.port) as dongle:
+
+        def flood():
+            fake.wait_rx_enabled(timeout=1.0)
+            fake.rx_drops += 3
+            for _ in range(5):
+                fake.inject_audio(chunk, sample_rate=16000, channels=1, source="a2dp")
+
+        t = threading.Thread(target=flood, daemon=True)
+        t.start()
+        clip = dongle.record(0.04, source="a2dp")
+        t.join(timeout=1.0)
+
+    assert clip.dropped >= 3

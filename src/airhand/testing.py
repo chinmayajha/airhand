@@ -53,7 +53,8 @@ class FakeDongle:
         self.hfp_state = hfp_state
         self.hfp_rate = hfp_rate
         self.rx_source = "off"
-        self.rx_stereo = False
+        self.rx_drops = 0
+        self.tx_drops = 0
         self.tx_audio = bytearray()
         self.commands: list[tuple[str, ...]] = []
         self._replies: dict[str, str] = {}
@@ -184,10 +185,13 @@ class FakeDongle:
             return "err bad args"
         sub, rest = args[0], args[1:]
         if sub == "status" and not rest:
+            peer = self.chosen or (self.hosts[0][0] if self.hosts else "none")
+            if self.a2dp_state == "idle" and self.hfp_state == "idle":
+                peer = "none"
             return (
                 f"ok a2dp={self.a2dp_state} a2dp_rate={self.a2dp_rate} a2dp_ch=2 "
                 f"hfp={self.hfp_state} hfp_rate={self.hfp_rate} rx={self.rx_source} "
-                f"rx_ch={2 if self.rx_stereo else 1} tx_ms=0"
+                f"tx_ms=0 rx_drop={self.rx_drops} tx_drop={self.tx_drops} peer={peer}"
             )
         routes = {"rx": self._audio_rx_reply, "sco": self._audio_sco_reply, "tx": self._audio_tx_reply}
         handler = routes.get(sub)
@@ -200,10 +204,9 @@ class FakeDongle:
         return "ok"
 
     def _audio_rx_reply(self, args: tuple[str, ...]) -> str:
-        if not args or args[0] not in ("off", "auto", "a2dp", "hfp"):
+        if len(args) != 1 or args[0] not in ("off", "auto", "a2dp", "hfp"):
             return "err bad args"
         self.rx_source = args[0]
-        self.rx_stereo = len(args) == 2 and args[1] == "stereo"
         if self.rx_source == "off":
             self._rx_enabled.clear()
         else:

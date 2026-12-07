@@ -42,10 +42,10 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `status` | | Replies `ok conn=yes\|no sec=<level> interval_ms=<n> hid_init=<err> uptime_s=<n>`. |
 | `hosts` | | Replies `ok count=<n> use=<addr\|any> conn=<addr\|none>`. |
 | `host` | `<index>` | Replies `ok addr=<addr> name=<name>`. |
-| `use` | `<addr\|any>` | Restricts BLE HID connections to one paired host, or `any`. |
+| `use` | `<addr\|any>` | Restricts BLE HID and Classic audio connections to one paired host, or `any`. |
 | `unpair` | | Forgets every paired BLE and Classic Bluetooth host. |
-| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp rx_ch=<1\|2> tx_ms=<ms>`. |
-| `audio rx` | `<off\|auto\|a2dp\|hfp> [mono\|stereo]` | Starts or stops streaming phone audio back to the host as binary frames. Default `mono` downmixes stereo A2DP 2:1 (44.1→22.05 kHz, 48→24 kHz) to keep 921600 baud well below saturation. |
+| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp tx_ms=<ms> rx_drop=<n> tx_drop=<n> peer=<addr\|none>`. |
+| `audio rx` | `<off\|auto\|a2dp\|hfp>` | Starts or stops streaming phone audio back to the host as mono binary frames. Stereo A2DP is downmixed 2:1 (44.1→22.05 kHz, 48→24 kHz) to keep 921600 baud well below saturation. |
 | `audio sco` | `<on\|off>` | Opens or closes the HFP SCO voice channel to the connected phone. Replies `err not connected` if HFP is idle. |
 | `audio tx clear` | | Discards queued outgoing HFP microphone PCM on the dongle. |
 

@@ -124,7 +124,7 @@ def test_old_series_firmware_is_refused(plugged):
         Dongle(port=fake.port)
 
 
-def test_esp32_usb_bridge_is_discovered_by_chip_id(plugged, monkeypatch):
+def test_foreign_usb_serial_ports_are_never_probed_and_serial_lookup_is_passive(plugged, monkeypatch):
     fake = plugged(serial_number="A4CF12345678")
 
     def cp2102_port():
@@ -132,7 +132,7 @@ def test_esp32_usb_bridge_is_discovered_by_chip_id(plugged, monkeypatch):
             "Port",
             (),
             {
-                "serial_number": "0001",
+                "serial_number": "CP2102-SERIAL",
                 "device": fake.port,
                 "product": "CP2102N USB to UART Bridge Controller",
                 "vid": 0x10C4,
@@ -146,6 +146,11 @@ def test_esp32_usb_bridge_is_discovered_by_chip_id(plugged, monkeypatch):
         )
 
     monkeypatch.setattr(_dongle.list_ports, "comports", lambda: [cp2102_port(), other_usb_port()])
-    assert serial_numbers() == ["A4CF12345678"]
-    Dongle().tap(0.5, 0.5)
+    real_open = _dongle._open_serial
+    monkeypatch.setattr(_dongle, "_open_serial", lambda *_a, **_kw: pytest.fail("discovery must never open ports"))
+    assert serial_numbers() == []
+    assert _dongle.port_of("CP2102-SERIAL") == fake.port
+
+    monkeypatch.setattr(_dongle, "_open_serial", real_open)
+    Dongle("CP2102-SERIAL").tap(0.5, 0.5)
     assert fake.commands == [("tap", "0.5000", "0.5000")]
