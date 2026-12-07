@@ -1,0 +1,166 @@
+import io
+import math
+import struct
+import threading
+import wave
+
+import pytest
+
+from airhand import AudioClip, Dongle, HostUnavailable, Refused
+from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame, meta_byte
+
+
+def _sine_pcm(freq_hz: float, sample_rate: int, duration_s: float, channels: int = 1) -> bytes:
+    n = int(sample_rate * duration_s)
+    samples = []
+    for i in range(n):
+        val = int(12000 * math.sin(2 * math.pi * freq_hz * i / sample_rate))
+        samples.extend([val] * channels)
+    return struct.pack(f"<{len(samples)}h", *samples)
+
+
+def test_frame_demux_handles_interleaved_utf8_lines_and_binary_frames():
+    lines: list[str] = []
+    frames: list[tuple[int, int, int, bytes]] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+
+    # Payload intentionally contains sync bytes 0xFF 0xFE and newlines inside PCM.
+    payload = b"\xff\xfe\n\r\x01\x02\x03\x04"
+    f1 = encode_frame(CHAN_A2DP_RX, 22050, 1, payload)
+    # UTF-8 line with curly apostrophe (multi-byte UTF-8) must never false-trigger binary sync.
+    utf8_line = "1 ok addr=AA:BB:CC:DD:EE:01 name=Chinmay’s iPhone\n".encode()
+    f2 = encode_frame(CHAN_HFP_RX, 16000, 1, b"\x10\x20\x30\x40")
+
+    # Feed byte-by-byte to catch every boundary condition.
+    stream = utf8_line + f1 + b"2 ok\n" + f2
+    for b in stream:
+        demux.feed(bytes([b]))
+
+    assert lines == ["1 ok addr=AA:BB:CC:DD:EE:01 name=Chinmay’s iPhone", "2 ok"]
+    assert frames == [
+        (CHAN_A2DP_RX, 22050, 1, payload),
+        (CHAN_HFP_RX, 16000, 1, b"\x10\x20\x30\x40"),
+    ]
+
+
+def test_frame_demux_drops_corrupt_crc_and_resyncs():
+    lines: list[str] = []
+    frames: list[tuple[int, int, int, bytes]] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+
+    bad = bytearray(encode_frame(CHAN_HFP_TX, 16000, 1, b"\x01\x02\x03\x04"))
+    bad[-1] ^= 0xFF
+    good = encode_frame(CHAN_HFP_RX, 8000, 1, b"\xaa\xbb")
+
+    demux.feed(bytes(bad) + b"5 ok\n" + good)
+
+    assert lines == ["5 ok"]
+    assert frames == [(CHAN_HFP_RX, 8000, 1, b"\xaa\xbb")]
+
+
+def test_audio_clip_wav_roundtrip_and_resample(tmp_path):
+    pcm_stereo = _sine_pcm(440.0, 44100, 0.1, channels=2)
+    clip = AudioClip(pcm_stereo, sample_rate=44100, channels=2)
+    assert clip.duration_s == pytest.approx(0.1, abs=1e-3)
+
+    wav_path = tmp_path / "tone.wav"
+    clip.save(wav_path)
+    loaded = AudioClip.from_wav(wav_path)
+    assert loaded == clip
+
+    # Also verify standard wave module reads to_wav() cleanly.
+    with wave.open(io.BytesIO(clip.to_wav()), "rb") as w:
+        assert (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (2, 2, 44100)
+
+    down = clip.resampled(16000, channels=1)
+    assert down.sample_rate == 16000
+    assert down.channels == 1
+    assert down.duration_s == pytest.approx(0.1, abs=1e-2)
+    assert len(down.pcm) % 2 == 0
+
+
+def test_audio_status_and_record_from_phone(plugged):
+    fake = plugged(a2dp_state="streaming", a2dp_rate=44100, hfp_state="connected", hfp_rate=16000)
+    pcm = _sine_pcm(1000.0, 22050, 0.05, channels=1)
+    with Dongle(port=fake.port) as dongle:
+        st = dongle.audio_status()
+        assert st["a2dp"] == "streaming"
+        assert st["hfp"] == "connected"
+
+        def feeder():
+            fake.wait_rx_enabled(timeout=1.0)
+            fake.inject_audio(pcm, sample_rate=22050, channels=1, source="a2dp")
+
+        t = threading.Thread(target=feeder, daemon=True)
+        t.start()
+        clip = dongle.record(0.05, source="a2dp")
+        t.join(timeout=1.0)
+
+    assert clip.sample_rate == 22050
+    assert clip.channels == 1
+    assert clip.pcm == pcm
+    assert ("audio", "rx", "off") in fake.commands
+
+
+def test_record_returns_empty_clip_when_phone_is_silent(plugged):
+    fake = plugged(a2dp_state="connected", hfp_state="connected")
+    with Dongle(port=fake.port) as dongle:
+        clip = dongle.record(0.05, wait_for_audio_s=0.05)
+    assert clip.pcm == b""
+
+
+def test_hid_commands_work_concurrently_during_audio_stream(plugged):
+    fake = plugged(a2dp_state="streaming")
+    pcm = _sine_pcm(440.0, 22050, 0.02, channels=1)
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="a2dp") as chunks:
+        fake.inject_audio(pcm, sample_rate=22050, channels=1, source="a2dp")
+        dongle.tap(0.5, 0.5)
+        dongle.key("enter")
+        got = bytearray()
+        while len(got) < len(pcm):
+            got.extend(next(chunks).pcm)
+
+    assert bytes(got) == pcm
+    assert ("tap", "0.5000", "0.5000") in fake.commands
+    assert ("key", "enter") in fake.commands
+
+
+def test_play_opens_and_restores_sco_and_resamples_to_hfp_rate(plugged):
+    fake = plugged(hfp_state="connected", hfp_rate=16000)
+    clip_44k = AudioClip(_sine_pcm(440.0, 44100, 0.06, channels=2), sample_rate=44100, channels=2)
+    with Dongle(port=fake.port) as dongle:
+        dongle.play(clip_44k, wait=False)
+
+    assert ("audio", "sco", "on") in fake.commands
+    assert ("audio", "sco", "off") in fake.commands
+    expected = clip_44k.resampled(16000, channels=1).pcm
+    assert fake.tx_audio == expected
+
+
+def test_play_keeps_sco_open_when_already_active(plugged):
+    fake = plugged(hfp_state="audio", hfp_rate=8000)
+    clip = AudioClip(_sine_pcm(440.0, 8000, 0.04, channels=1), sample_rate=8000, channels=1)
+    with Dongle(port=fake.port) as dongle:
+        dongle.play(clip, wait=False)
+
+    assert ("audio", "sco", "on") not in fake.commands
+    assert ("audio", "sco", "off") not in fake.commands
+    assert fake.tx_audio == clip.pcm
+
+
+def test_play_refuses_when_hfp_is_not_connected(plugged):
+    fake = plugged(hfp_state="idle")
+    clip = AudioClip(b"\x00\x00" * 160, sample_rate=16000, channels=1)
+    with Dongle(port=fake.port) as dongle, pytest.raises(HostUnavailable):
+        dongle.play(clip)
+
+
+def test_bad_audio_source_is_refused(plugged):
+    fake = plugged()
+    with Dongle(port=fake.port) as dongle, pytest.raises(Refused):
+        dongle.record(0.05, source="bluetooth")
+
+
+def test_meta_byte_encodes_rate_and_channels():
+    assert meta_byte(16000, 1) == 0x01
+    assert meta_byte(44100, 2) == 0x15

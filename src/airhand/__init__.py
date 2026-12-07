@@ -1,4 +1,4 @@
-"""Drive any device that accepts a Bluetooth keyboard and mouse, through an airhand dongle on USB serial."""
+"""Drive any phone or device via an ESP32 Bluetooth HID + audio (A2DP/HFP) dongle on USB serial."""
 
 from airhand._dongle import (
     BUTTONS,
@@ -17,10 +17,12 @@ from airhand._dongle import (
     port_of,
     serial_numbers,
 )
+from airhand._frame import AudioClip
 from airhand._update import update
 
 __all__ = [
     "AirhandError",
+    "AudioClip",
     "BUTTONS",
     "KEYS",
     "MEDIA",

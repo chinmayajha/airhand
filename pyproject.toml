@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airhand"
-version = "0.1.7"
-description = "Drive any device that accepts a Bluetooth keyboard and mouse from Python, through an nRF52840 dongle."
+version = "0.2.0"
+description = "Drive any phone or device from Python over Bluetooth HID + audio (A2DP/HFP) via an ESP32."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
 authors = [{ name = "Chinmay Jha" }]
-keywords = ["bluetooth", "ble", "hid", "keyboard", "mouse", "automation", "testing", "nrf52840"]
+keywords = ["bluetooth", "ble", "hid", "a2dp", "hfp", "audio", "keyboard", "mouse", "automation", "testing", "esp32"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -25,7 +25,7 @@ classifiers = [
 dependencies = ["pyserial>=3.5"]
 
 [project.optional-dependencies]
-update = ["smpclient[serial]>=7.4,<8"]
+update = ["esptool>=4.7"]
 
 [project.scripts]
 airhand = "airhand._cli:main"
@@ -38,14 +38,14 @@ Issues = "https://github.com/chinmayajha/airhand/issues"
 dev = ["pytest>=8", "ruff>=0.6"]
 
 [tool.hatch.build]
-# The release workflow builds the firmware into src/airhand/firmware.bin before it builds the package.
-artifacts = ["src/airhand/firmware.bin"]
+# The release workflow builds the ESP32 firmware into src/airhand/firmware.zip before building the package.
+artifacts = ["src/airhand/firmware.zip"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/airhand"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/airhand", "tests", "firmware/src", "firmware/tests", "firmware/CMakeLists.txt", "firmware/prj.conf", "firmware/VERSION", "firmware/app.overlay", "firmware/sysbuild.conf", "firmware/sysbuild.cmake", "firmware/sysbuild", "docs", "README.md", "LICENSE"]
+include = ["src/airhand", "tests", "firmware/main", "firmware/tests", "firmware/CMakeLists.txt", "firmware/sdkconfig.defaults", "firmware/partitions.csv", "firmware/VERSION", "docs", "README.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 120
