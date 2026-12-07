@@ -149,6 +149,7 @@ class AudioClip:
     pcm: bytes
     sample_rate: int
     channels: int = 1
+    dropped: int = 0
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:

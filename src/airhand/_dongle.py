@@ -9,7 +9,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from serial import Serial
@@ -19,23 +19,21 @@ from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, AudioClip, St
 
 FIRMWARE = "airhand"
 USB_PRODUCT = "airhand"
-# Common ESP32 USB-UART bridges and native USB-JTAG VIDs: Silicon Labs CP210x, Espressif, WCH CH34x, FTDI.
-ESP32_VIDS = frozenset({0x10C4, 0x303A, 0x1A86, 0x0403})
 # A client works with firmware of its own minor series; until 1.0.0 a minor release may change the protocol.
 FIRMWARE_SERIES = "0.2"
 BAUDRATE = 921600
 REPLY_WAIT_S = 2.0
-PROBE_WAIT_S = 0.5
 TYPE_WAIT_PER_CHAR_S = 0.05
 TEXT_CHUNK = 64
 WHEEL_STEP_S = 0.015
 HOST_WAIT_S = 10.0
 PORT_WAIT_S = 10.0
 POLL_S = 0.1
-AUDIO_QUEUE_MAX = 128
+AUDIO_QUEUE_MAX = 512
 TX_CHUNK_SAMPLES = 240  # 15 ms @ 16 kHz (480 bytes), 30 ms @ 8 kHz
 TX_PREBUFFER_S = 0.09
 AUDIO_SOURCES = frozenset({"auto", "a2dp", "hfp"})
+_STREAM_EOF = object()
 # A host that reconnects encrypts the link a moment later.
 HOST_COMING_UP = frozenset({"not connected", "not secure"})
 
@@ -162,13 +160,19 @@ def _host_entry(data: str) -> tuple[str, str]:
     return address.removeprefix("addr="), name
 
 
+@dataclass
+class _AudioStream:
+    queue: queue.Queue[AudioClip | object]
+    dropped: int = 0
+
+
 def _open_serial(port: str, *, baudrate: int = BAUDRATE, timeout: float = POLL_S) -> Serial:
     """Opens a serial port without changing DTR/RTS (clearing DTR before RTS resets ESP32-DevKitC)."""
     try:
         return Serial(port, baudrate=baudrate, timeout=timeout)
     except OSError as exc:
-        # macOS ptys reject IOSSIOSPEED (ENOTTY) above 230400; fall back to standard B115200 for ptys.
-        if exc.errno != errno.ENOTTY or baudrate == 115200:
+        # macOS pseudo-terminals (/dev/ttys*) reject IOSSIOSPEED (ENOTTY) above 230400.
+        if exc.errno != errno.ENOTTY or not port.startswith("/dev/ttys") or baudrate == 115200:
             raise
         return Serial(port, baudrate=115200, timeout=timeout)
 
@@ -199,7 +203,7 @@ class Dongle:
         self._pending: dict[str, tuple[threading.Event, list[tuple[str, str]]]] = {}
         self._pending_lock = threading.Lock()
         self._audio_lock = threading.Lock()
-        self._audio_queue: queue.Queue[AudioClip] | None = None
+        self._audio_stream: _AudioStream | None = None
         self._touch = touch
         self.identity = self._connect(wait_s=0)
 
@@ -303,44 +307,41 @@ class Dongle:
         self._simple("audio", "sco", "on" if enabled else "off")
 
     @contextmanager
-    def stream_audio(self, *, source: str = "auto", stereo: bool = False) -> Iterator[Iterator[AudioClip]]:
-        """Stream live audio from the phone (A2DP media and/or HFP call audio) as :class:`AudioClip` chunks."""
+    def _rx_stream(self, source: str) -> Iterator[tuple[_AudioStream, int]]:
         _validate_audio_source(source)
-        audio_q: queue.Queue[AudioClip] = queue.Queue(maxsize=AUDIO_QUEUE_MAX)
+        start_drops = _rx_drop_count(self.audio_status())
+        stream = _AudioStream(queue.Queue(maxsize=AUDIO_QUEUE_MAX))
         with self._audio_lock:
-            self._audio_queue = audio_q
-        self._simple("audio", "rx", source, "stereo" if stereo else "mono")
+            self._audio_stream = stream
         try:
-            yield _queue_iter(audio_q)
+            self._simple("audio", "rx", source)
+            yield stream, start_drops
         finally:
             with self._audio_lock:
-                self._audio_queue = None
+                self._audio_stream = None
             with suppress(AirhandError, OSError):
                 self._simple("audio", "rx", "off")
+
+    @contextmanager
+    def stream_audio(self, *, source: str = "auto") -> Iterator[Iterator[AudioClip]]:
+        """Stream live mono audio from the phone (A2DP media and/or HFP call audio) as :class:`AudioClip` chunks."""
+        with self._rx_stream(source) as (stream, _start_drops):
+            yield _queue_iter(stream.queue)
 
     def record(
         self,
         seconds: float,
         *,
         source: str = "auto",
-        stereo: bool = False,
         wait_for_audio_s: float = 5.0,
     ) -> AudioClip:
-        """Capture ``seconds`` of audio from the phone; returns an empty clip if the phone stayed silent."""
+        """Capture ``seconds`` of mono audio from the phone; returns an empty clip if the phone stayed silent."""
         if seconds <= 0:
             raise ValueError("seconds must be positive")
-        _validate_audio_source(source)
-        audio_q: queue.Queue[AudioClip] = queue.Queue(maxsize=AUDIO_QUEUE_MAX)
-        with self._audio_lock:
-            self._audio_queue = audio_q
-        self._simple("audio", "rx", source, "stereo" if stereo else "mono")
-        try:
-            return _collect_audio(audio_q, seconds, wait_for_audio_s)
-        finally:
-            with self._audio_lock:
-                self._audio_queue = None
-            with suppress(AirhandError, OSError):
-                self._simple("audio", "rx", "off")
+        with self._rx_stream(source) as (stream, start_drops):
+            clip = _collect_audio(stream.queue, seconds, wait_for_audio_s)
+        fw_drops = max(0, self._fw_rx_drops() - start_drops)
+        return replace(clip, dropped=stream.dropped + fw_drops)
 
     def play(
         self,
@@ -348,14 +349,13 @@ class Dongle:
         *,
         sample_rate: int | None = None,
         open_sco: bool = True,
-        wait: bool = True,
     ) -> None:
-        """Stream audio into the phone's Bluetooth headset microphone over HFP SCO."""
+        """Stream audio in real time into the phone's Bluetooth headset microphone over HFP SCO."""
         clip = _coerce_clip(audio, sample_rate)
         rate, opened_sco = self._prepare_hfp_tx(open_sco)
         mono = clip.resampled(rate, channels=1)
         try:
-            self._send_audio_frames(mono, wait=wait)
+            self._send_audio_frames(mono)
         finally:
             if opened_sco:
                 with suppress(AirhandError, OSError):
@@ -400,7 +400,13 @@ class Dongle:
             time.sleep(POLL_S)
         raise HostUnavailable("HFP SCO voice channel did not open in time", "not connected")
 
-    def _send_audio_frames(self, clip: AudioClip, *, wait: bool) -> None:
+    def _fw_rx_drops(self) -> int:
+        try:
+            return _rx_drop_count(self.audio_status())
+        except (AirhandError, OSError):
+            return 0
+
+    def _send_audio_frames(self, clip: AudioClip) -> None:
         chunk_bytes = TX_CHUNK_SAMPLES * 2
         bytes_per_s = clip.sample_rate * 2
         start = time.monotonic()
@@ -410,14 +416,12 @@ class Dongle:
             frame = encode_frame(CHAN_HFP_TX, clip.sample_rate, 1, payload)
             self._write_raw(frame)
             sent += len(payload)
-            if wait:
-                ahead = (sent / bytes_per_s) - (time.monotonic() - start)
-                if ahead > TX_PREBUFFER_S:
-                    time.sleep(ahead - TX_PREBUFFER_S)
-        if wait:
-            remaining = (sent / bytes_per_s) - (time.monotonic() - start)
-            if remaining > 0:
-                time.sleep(remaining)
+            ahead = (sent / bytes_per_s) - (time.monotonic() - start)
+            if ahead > TX_PREBUFFER_S:
+                time.sleep(ahead - TX_PREBUFFER_S)
+        remaining = (sent / bytes_per_s) - (time.monotonic() - start)
+        if remaining > 0:
+            time.sleep(remaining)
 
     def _write_raw(self, data: bytes) -> None:
         with self._tx_lock:
@@ -579,19 +583,22 @@ class Dongle:
 
     def _reader_loop(self) -> None:
         demux = StreamDemux(on_line=self._on_line, on_frame=self._on_frame)
-        while not self._stop_rx.is_set():
-            link = self._link
-            if link is None:
-                return
-            try:
-                chunk = link.read(link.in_waiting or 1)
-            except OSError as exc:
-                if not self._stop_rx.is_set():
-                    self._rx_error = exc
-                    self._wake_all_pending()
-                return
-            if chunk:
-                demux.feed(chunk)
+        try:
+            while not self._stop_rx.is_set():
+                link = self._link
+                if link is None:
+                    return
+                try:
+                    chunk = link.read(link.in_waiting or 1)
+                except OSError as exc:
+                    if not self._stop_rx.is_set():
+                        self._rx_error = exc
+                        self._wake_all_pending()
+                    return
+                if chunk:
+                    demux.feed(chunk)
+        finally:
+            self._end_audio_stream()
 
     def _on_line(self, line: str) -> None:
         reply_id, _, rest = line.partition(" ")
@@ -609,15 +616,20 @@ class Dongle:
         if chan not in (CHAN_A2DP_RX, CHAN_HFP_RX) or not payload:
             return
         with self._audio_lock:
-            audio_q = self._audio_queue
-        if audio_q is None:
-            return
-        clip = AudioClip(payload, sample_rate=sample_rate, channels=channels)
-        if audio_q.full():
-            with suppress(queue.Empty):
-                audio_q.get_nowait()
-        with suppress(queue.Full):
-            audio_q.put_nowait(clip)
+            stream = self._audio_stream
+            if stream is not None:
+                _push_audio_chunk(stream, AudioClip(payload, sample_rate=sample_rate, channels=channels))
+
+    def _end_audio_stream(self) -> None:
+        with self._audio_lock:
+            stream = self._audio_stream
+            if stream is None:
+                return
+            if stream.queue.full():
+                with suppress(queue.Empty):
+                    stream.queue.get_nowait()
+            with suppress(queue.Full):
+                stream.queue.put_nowait(_STREAM_EOF)
 
     def _wake_all_pending(self) -> None:
         with self._pending_lock:
@@ -638,14 +650,36 @@ class Dongle:
             with suppress(OSError):
                 link.close()
         self._wake_all_pending()
+        self._end_audio_stream()
 
 
-def _queue_iter(audio_q: queue.Queue[AudioClip]) -> Iterator[AudioClip]:
+def _push_audio_chunk(stream: _AudioStream, clip: AudioClip) -> None:
+    if stream.queue.full():
+        with suppress(queue.Empty):
+            stream.queue.get_nowait()
+        stream.dropped += 1
+        if stream.dropped == 1:
+            log.warning("audio receive queue full; dropping oldest chunk")
+    with suppress(queue.Full):
+        stream.queue.put_nowait(clip)
+
+
+def _rx_drop_count(status: dict[str, str]) -> int:
+    try:
+        return int(status.get("rx_drop", "0"))
+    except ValueError:
+        return 0
+
+
+def _queue_iter(audio_q: queue.Queue[AudioClip | object]) -> Iterator[AudioClip]:
     while True:
-        yield audio_q.get()
+        item = audio_q.get()
+        if item is _STREAM_EOF:
+            raise DongleLost("The dongle link dropped while streaming audio")
+        yield item  # type: ignore[misc]
 
 
-def _collect_audio(audio_q: queue.Queue[AudioClip], seconds: float, wait_for_audio_s: float) -> AudioClip:
+def _collect_audio(audio_q: queue.Queue[AudioClip | object], seconds: float, wait_for_audio_s: float) -> AudioClip:
     buf = bytearray()
     rate, channels = 0, 0
     deadline = time.monotonic() + wait_for_audio_s
@@ -654,6 +688,9 @@ def _collect_audio(audio_q: queue.Queue[AudioClip], seconds: float, wait_for_aud
         chunk = _next_audio_chunk(audio_q, remaining)
         if chunk is None:
             continue
+        if chunk is _STREAM_EOF:
+            raise DongleLost("The dongle link dropped while recording audio")
+        assert isinstance(chunk, AudioClip)
         if not started:
             rate, channels, started = chunk.sample_rate, chunk.channels, True
             deadline = time.monotonic() + seconds
@@ -663,7 +700,7 @@ def _collect_audio(audio_q: queue.Queue[AudioClip], seconds: float, wait_for_aud
     return AudioClip(bytes(buf), sample_rate=rate or 16000, channels=channels or 1)
 
 
-def _next_audio_chunk(audio_q: queue.Queue[AudioClip], remaining: float) -> AudioClip | None:
+def _next_audio_chunk(audio_q: queue.Queue[AudioClip | object], remaining: float) -> AudioClip | object | None:
     try:
         return audio_q.get(timeout=min(POLL_S, remaining))
     except queue.Empty:
@@ -694,75 +731,36 @@ def _validate_audio_source(source: str) -> None:
         raise Refused(f"Unknown audio source '{source}'; expected one of {allowed}", "bad args")
 
 
-def candidate_ports() -> list:
-    """All plugged-in serial ports that could be an airhand ESP32 dongle (flashed or factory)."""
-    return [port for port in list_ports.comports() if _is_candidate(port)]
-
-
-def _is_candidate(port) -> bool:
-    if getattr(port, "product", None) == USB_PRODUCT:
-        return True
-    return getattr(port, "vid", None) in ESP32_VIDS
-
-
-def probe_chip_id(port_device: str) -> str | None:
-    """Probes one serial port with ``version`` (without resetting ESP32) and returns its ``id=`` if it runs airhand."""
-    try:
-        link = _open_serial(port_device, timeout=PROBE_WAIT_S)
-    except OSError:
-        return None
-    try:
-        link.reset_input_buffer()
-        link.write(b"1 version\n")
-        link.flush()
-        deadline = time.monotonic() + PROBE_WAIT_S
-        while time.monotonic() < deadline:
-            line = link.readline().decode("utf-8", errors="replace").strip()
-            if line.startswith("1 ok airhand "):
-                return _fields(line.removeprefix("1 ok ")).get("id")
-    except OSError:
-        return None
-    finally:
-        with suppress(OSError):
-            link.close()
-    return None
-
-
-def _dongle_entries() -> list[tuple[str, str]]:
-    """Returns ``(serial_or_chip_id, device_path)`` for every plugged-in airhand dongle."""
-    found: list[tuple[str, str]] = []
-    for port in candidate_ports():
-        if getattr(port, "product", None) == USB_PRODUCT and port.serial_number:
-            found.append((port.serial_number, port.device))
-            continue
-        chip_id = probe_chip_id(port.device)
-        if chip_id:
-            found.append((chip_id, port.device))
-    return found
+def ports(serial: str | None = None, product: str = USB_PRODUCT) -> list:
+    """The plugged-in ports whose USB product string is ``product`` (passive OS lookup; never opens ports)."""
+    return [
+        port
+        for port in list_ports.comports()
+        if getattr(port, "product", None) == product and port.serial_number and serial in (None, port.serial_number)
+    ]
 
 
 def port_of(serial_number: str | None) -> str | None:
-    """The serial port of the dongle with this chip ID or USB serial number, or None when not plugged in."""
+    """The serial port with this USB serial number, or None when not plugged in (never probes ports)."""
     if serial_number is None:
         return None
-    for port in candidate_ports():
+    for port in list_ports.comports():
         if port.serial_number == serial_number:
             return port.device
-    for chip_id, device in _dongle_entries():
-        if chip_id == serial_number:
-            return device
     return None
 
 
 def serial_numbers() -> list[str]:
-    """The chip IDs (or USB serial numbers) of the plugged-in airhand dongles."""
-    return sorted(ident for ident, _ in _dongle_entries())
+    """The USB serial numbers of the plugged-in airhand dongles (passive OS lookup; never opens ports)."""
+    return sorted(port.serial_number for port in ports())
 
 
 def _only_dongle() -> str:
     found = serial_numbers()
     if not found:
-        raise DongleLost("No airhand dongle is plugged in")
+        raise DongleLost(
+            "No airhand dongle is plugged in (for an unlabelled ESP32 USB-UART bridge, pass port= or serial=)"
+        )
     if len(found) > 1:
         raise ValueError(f"Several airhand dongles are plugged in ({', '.join(found)}); give the serial number of one")
     return found[0]

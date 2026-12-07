@@ -1,5 +1,8 @@
+import os
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +34,7 @@ def radio(tmp_path_factory) -> Path:
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-pthread",
             f'-DPROTO_VERSION="{VERSION}"',
             "-o",
             str(binary),
@@ -44,10 +48,13 @@ def radio(tmp_path_factory) -> Path:
 
 
 class Radio:
-    def __init__(self, binary: Path, log: Path, host: bool) -> None:
+    def __init__(self, binary: Path, log: Path, host: bool, sleep: bool = False) -> None:
         self.log = log
         log.write_text("")
-        self.proc = subprocess.Popen([str(binary), str(log), "1" if host else "0"], stdout=subprocess.PIPE, text=True)
+        env = {**os.environ, "FAKE_RADIO_SLEEP": "1"} if sleep else None
+        self.proc = subprocess.Popen(
+            [str(binary), str(log), "1" if host else "0"], stdout=subprocess.PIPE, text=True, env=env
+        )
         self.port = self.proc.stdout.readline().strip()
 
     def reports(self) -> list[tuple]:
@@ -61,8 +68,8 @@ class Radio:
 def serve(radio, tmp_path):
     started: list[Radio] = []
 
-    def start(host: bool = True) -> Radio:
-        started.append(Radio(radio, tmp_path / f"reports{len(started)}.log", host))
+    def start(host: bool = True, sleep: bool = False) -> Radio:
+        started.append(Radio(radio, tmp_path / f"reports{len(started)}.log", host, sleep=sleep))
         return started[-1]
 
     yield start
@@ -238,11 +245,15 @@ def test_c_audio_framing_and_protocol_loopback(serve):
     radio = serve()
     pcm = bytes(range(256)) * 2  # 512 bytes = 256 mono 16-bit samples
     with Dongle(port=radio.port) as dongle:
-        assert dongle.audio_status()["hfp"] == "connected"
+        st = dongle.audio_status()
+        assert st["hfp"] == "connected"
+        assert st["peer"] == "AA:BB:CC:DD:EE:01"
+        assert st["rx_drop"] == "0"
+        assert st["tx_drop"] == "0"
         dongle.sco(True)
         assert dongle.audio_status()["hfp"] == "audio"
         with dongle.stream_audio(source="hfp") as chunks:
-            dongle.play(pcm, sample_rate=16000, open_sco=False, wait=False)
+            dongle.play(pcm, sample_rate=16000, open_sco=False)
             got = bytearray()
             while len(got) < len(pcm):
                 got.extend(next(chunks).pcm)
@@ -251,3 +262,39 @@ def test_c_audio_framing_and_protocol_loopback(serve):
         assert dongle.audio_status()["hfp"] == "connected"
         with pytest.raises(Refused):
             dongle._simple("audio", "bogus")
+
+
+def test_c_audio_frames_flow_concurrently_during_blocking_hold(serve):
+    radio = serve(sleep=True)
+    pcm = b"\x11\x22" * (16000 // 2)  # 0.5 s @ 16 kHz mono
+    with Dongle(port=radio.port) as dongle:
+        dongle.sco(True)
+        with dongle.stream_audio(source="hfp") as chunks:
+            hold_done = threading.Event()
+            play_done = threading.Event()
+            seen_before_hold_done = 0
+
+            def do_play():
+                dongle.play(pcm, sample_rate=16000, open_sco=False)
+                play_done.set()
+
+            def do_hold():
+                time.sleep(0.05)
+                dongle.hold(0.5, 0.5, 250)
+                hold_done.set()
+
+            tp = threading.Thread(target=do_play, daemon=True)
+            th = threading.Thread(target=do_hold, daemon=True)
+            tp.start()
+            th.start()
+            got = bytearray()
+            while len(got) < len(pcm):
+                got.extend(next(chunks).pcm)
+                if not hold_done.is_set():
+                    seen_before_hold_done = len(got)
+            tp.join(timeout=2.0)
+            th.join(timeout=2.0)
+            assert play_done.is_set() and hold_done.is_set()
+        assert bytes(got) == pcm
+        # More than the initial 90 ms prebuffer must have looped back while hold() was sleeping.
+        assert seen_before_hold_done > 16000 * 2 * 0.25

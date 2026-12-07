@@ -71,11 +71,11 @@ def test_update_invokes_esptool_without_touching_nvs(plugged, bundle, monkeypatc
 
 
 def test_update_resolves_single_or_fails_on_missing_or_multiple(plugged, bundle):
-    with pytest.raises(AirhandError, match="No ESP32 dongle"):
+    with pytest.raises(AirhandError, match="No airhand dongle"):
         update(firmware=bundle("0.2.1"))
     plugged(serial_number="A")
     plugged(serial_number="B")
-    with pytest.raises(ValueError, match="Several serial devices"):
+    with pytest.raises(ValueError, match="Several airhand dongles"):
         update(firmware=bundle("0.2.1"))
-    with pytest.raises(AirhandError, match="No dongle with id"):
+    with pytest.raises(AirhandError, match="No dongle with serial"):
         update("NOSUCH", firmware=bundle("0.2.1"))

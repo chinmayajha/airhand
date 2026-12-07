@@ -25,7 +25,7 @@ classifiers = [
 dependencies = ["pyserial>=3.5"]
 
 [project.optional-dependencies]
-update = ["esptool>=4.7"]
+update = ["esptool>=5.0"]
 
 [project.scripts]
 airhand = "airhand._cli:main"

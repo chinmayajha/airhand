@@ -38,7 +38,6 @@ def _build_parser() -> argparse.ArgumentParser:
     rec.add_argument("output", help="path to output WAV file")
     rec.add_argument("--seconds", type=float, default=5.0, help="recording duration in seconds")
     rec.add_argument("--source", default="auto", choices=("auto", "a2dp", "hfp"))
-    rec.add_argument("--stereo", action="store_true", help="capture stereo A2DP (needs fast UART)")
     play = _subparser(sub, "play", "play a WAV file into the phone's Bluetooth mic via HFP")
     play.add_argument("input", help="path to input 16-bit PCM WAV file")
     return parser
@@ -86,9 +85,10 @@ def _run_audio(args: argparse.Namespace) -> int:
             print(" ".join(f"{k}={v}" for k, v in st.items()))
             return 0
         if args.audio_cmd == "record":
-            clip = dongle.record(args.seconds, source=args.source, stereo=args.stereo)
+            clip = dongle.record(args.seconds, source=args.source)
             clip.save(args.output)
-            print(f"Saved {clip.duration_s:.2f}s ({clip.sample_rate} Hz, {clip.channels} ch) to {args.output}")
+            note = f" ({clip.dropped} dropped)" if clip.dropped else ""
+            print(f"Saved {clip.duration_s:.2f}s ({clip.sample_rate} Hz, {clip.channels} ch){note} to {args.output}")
             return 0
         dongle.play(args.input)
         print(f"Played {args.input}")

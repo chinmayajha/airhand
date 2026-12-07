@@ -21,8 +21,8 @@ from airhand._dongle import (
     Dongle,
     DongleLost,
     WrongFirmware,
-    candidate_ports,
     port_of,
+    ports,
 )
 
 # ESP-IDF embeds esp_app_desc_t at offset 32 of every application .bin, starting with 0xABCD5432.
@@ -114,15 +114,15 @@ def _resolve_port(serial: str | None) -> str:
     if serial is not None:
         found = port_of(serial)
         if found is None:
-            raise DongleLost(f"No dongle with id '{serial}' is plugged in")
+            raise DongleLost(f"No dongle with serial '{serial}' is plugged in")
         return found
-    ports = candidate_ports()
-    if not ports:
-        raise DongleLost("No ESP32 dongle is plugged in")
-    if len(ports) > 1:
-        names = ", ".join(sorted(p.device for p in ports))
-        raise ValueError(f"Several serial devices are plugged in ({names}); pass --port or --serial")
-    return ports[0].device
+    found_ports = ports()
+    if not found_ports:
+        raise DongleLost("No airhand dongle is plugged in (pass --port or --serial for an unlabelled ESP32)")
+    if len(found_ports) > 1:
+        names = ", ".join(sorted(p.device for p in found_ports))
+        raise ValueError(f"Several airhand dongles are plugged in ({names}); pass --port or --serial")
+    return found_ports[0].device
 
 
 class _AnySeries(Dongle):
