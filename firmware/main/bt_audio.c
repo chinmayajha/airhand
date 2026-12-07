@@ -1,4 +1,5 @@
 #include "bt_audio.h"
+#include "bt_hid.h"
 #include "frame.h"
 #include "uart_link.h"
 
@@ -35,6 +36,7 @@ enum hfp_link_state  { HFP_IDLE = 0,  HFP_CONNECTED,  HFP_AUDIO };
 static SemaphoreHandle_t audio_lock;
 static RingbufHandle_t rx_rb;
 static RingbufHandle_t tx_rb;
+static bool audio_started;
 
 static volatile enum a2dp_link_state a2dp_state;
 static volatile uint32_t a2dp_rate = 44100;
@@ -45,8 +47,12 @@ static volatile enum hfp_link_state hfp_state;
 static volatile uint32_t hfp_rate = 16000;
 static uint8_t hfp_peer[6];
 
+static bool audio_has_chosen;
+static uint8_t audio_chosen_bda[6];
+
 static volatile enum proto_audio_src rx_src = AUDIO_SRC_OFF;
-static volatile bool rx_stereo;
+static uint32_t rx_drops;
+static uint32_t tx_drops;
 
 static const char *a2dp_name(enum a2dp_link_state s)
 {
@@ -68,6 +74,56 @@ static const char *rx_name(enum proto_audio_src s)
 	}
 }
 
+static void format_bda(const uint8_t bda[6], char out[PROTO_ADDR_LEN + 1])
+{
+	snprintf(out, PROTO_ADDR_LEN + 1, "%02X:%02X:%02X:%02X:%02X:%02X",
+		 bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+static bool is_classic_bonded(const uint8_t bda[6])
+{
+	int count = esp_bt_gap_get_bond_device_num();
+
+	if (count <= 0) {
+		return false;
+	}
+	esp_bd_addr_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return false;
+	}
+	bool found = false;
+
+	if (esp_bt_gap_get_bond_device_list(&count, list) == ESP_OK) {
+		for (int i = 0; i < count; i++) {
+			if (memcmp(list[i], bda, 6) == 0) {
+				found = true;
+				break;
+			}
+		}
+	}
+	free(list);
+	return found;
+}
+
+static bool peer_allowed(const uint8_t remote_bda[6])
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool chosen = audio_has_chosen;
+	uint8_t wanted[6];
+	memcpy(wanted, audio_chosen_bda, 6);
+	xSemaphoreGive(audio_lock);
+
+	if (!chosen || memcmp(remote_bda, wanted, 6) == 0) {
+		return true;
+	}
+	if (is_classic_bonded(wanted)) {
+		return false;
+	}
+	/* Chosen host uses a separate BLE random identity (e.g. iOS): still block any other bonded BLE host. */
+	return !bt_hid_is_bonded(remote_bda);
+}
+
 static void enqueue_rx(uint8_t chan, uint8_t meta, const uint8_t *pcm, size_t len)
 {
 	if (!rx_rb || !len) {
@@ -80,7 +136,9 @@ static void enqueue_rx(uint8_t chan, uint8_t meta, const uint8_t *pcm, size_t le
 		struct rx_packet pkt = {.chan = chan, .meta = meta, .len = chunk};
 
 		memcpy(pkt.pcm, pcm + off, chunk);
-		xRingbufferSend(rx_rb, &pkt, offsetof(struct rx_packet, pcm) + chunk, 0);
+		if (xRingbufferSend(rx_rb, &pkt, offsetof(struct rx_packet, pcm) + chunk, 0) != pdTRUE) {
+			__atomic_fetch_add(&rx_drops, 1u, __ATOMIC_RELAXED);
+		}
 		off += chunk;
 	}
 }
@@ -126,21 +184,47 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 	switch (event) {
 	case ESP_A2D_CONNECTION_STATE_EVT:
 		if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
+			if (!peer_allowed(param->conn_stat.remote_bda)) {
+				esp_a2d_sink_disconnect(param->conn_stat.remote_bda);
+				break;
+			}
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			memcpy(a2dp_peer, param->conn_stat.remote_bda, 6);
 			a2dp_state = A2DP_CONNECTED;
+			xSemaphoreGive(audio_lock);
 			uart_say("evt a2dp=connected");
 		} else if (param->conn_stat.state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
-			a2dp_state = A2DP_IDLE;
-			uart_say("evt a2dp=idle");
+			bool dropped_active = false;
+
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
+			if (a2dp_state != A2DP_IDLE && memcmp(a2dp_peer, param->conn_stat.remote_bda, 6) == 0) {
+				a2dp_state = A2DP_IDLE;
+				dropped_active = true;
+			}
+			xSemaphoreGive(audio_lock);
+			if (dropped_active) {
+				uart_say("evt a2dp=idle");
+			}
 		}
 		break;
 	case ESP_A2D_AUDIO_STATE_EVT:
 		if (param->audio_stat.state == ESP_A2D_AUDIO_STATE_STARTED) {
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			a2dp_state = A2DP_STREAMING;
+			xSemaphoreGive(audio_lock);
 			uart_say("evt a2dp=streaming");
-		} else if (a2dp_state == A2DP_STREAMING) {
-			a2dp_state = A2DP_CONNECTED;
-			uart_say("evt a2dp=connected");
+		} else {
+			bool was_streaming = false;
+
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
+			if (a2dp_state == A2DP_STREAMING) {
+				a2dp_state = A2DP_CONNECTED;
+				was_streaming = true;
+			}
+			xSemaphoreGive(audio_lock);
+			if (was_streaming) {
+				uart_say("evt a2dp=connected");
+			}
 		}
 		break;
 	case ESP_A2D_AUDIO_CFG_EVT:
@@ -166,18 +250,20 @@ static void a2dp_data_cb(const uint8_t *data, uint32_t len)
 	uint32_t rate = a2dp_rate;
 	uint8_t ch = a2dp_ch;
 
-	if (!rx_stereo && ch == 2) {
-		/* Downmix stereo 44.1/48 kHz -> mono 22.05/24 kHz so 921600 baud never overflows. */
+	if (ch == 2) {
+		/* Always downmix stereo 44.1/48 kHz -> mono 22.05/24 kHz to stay well below 921600 baud. */
 		size_t stereo_frames = len / 4u;
 		int16_t mono[RX_CHUNK_MAX / 2u];
 		size_t pos = 0;
 
 		while (pos < stereo_frames) {
 			size_t batch = stereo_frames - pos;
+
 			if (batch > RX_CHUNK_MAX) {
 				batch = RX_CHUNK_MAX;
 			}
 			size_t out_n = audio_downmix_2x((const int16_t *)(data + pos * 4u), batch, mono);
+
 			if (out_n > 0) {
 				enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate / 2u, false),
 					   (const uint8_t *)mono, out_n * 2u);
@@ -186,7 +272,7 @@ static void a2dp_data_cb(const uint8_t *data, uint32_t len)
 		}
 		return;
 	}
-	enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate, ch == 2), data, len);
+	enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate, false), data, len);
 }
 
 /* ---- HFP Hands-Free (Voice over HCI) ---- */
@@ -233,29 +319,50 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 	switch (event) {
 	case ESP_HF_CLIENT_CONNECTION_STATE_EVT:
 		if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_SLC_CONNECTED) {
+			if (!peer_allowed(param->conn_stat.remote_bda)) {
+				esp_hf_client_disconnect(param->conn_stat.remote_bda);
+				break;
+			}
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			memcpy(hfp_peer, param->conn_stat.remote_bda, 6);
 			hfp_state = HFP_CONNECTED;
+			xSemaphoreGive(audio_lock);
 			uart_say("evt hfp=connected");
 		} else if (param->conn_stat.state == ESP_HF_CLIENT_CONNECTION_STATE_DISCONNECTED) {
-			hfp_state = HFP_IDLE;
-			uart_say("evt hfp=idle");
+			bool dropped_active = false;
+
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
+			if (hfp_state != HFP_IDLE && memcmp(hfp_peer, param->conn_stat.remote_bda, 6) == 0) {
+				hfp_state = HFP_IDLE;
+				dropped_active = true;
+			}
+			xSemaphoreGive(audio_lock);
+			if (dropped_active) {
+				uart_say("evt hfp=idle");
+			}
 		}
 		break;
 	case ESP_HF_CLIENT_AUDIO_STATE_EVT:
 		if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			hfp_rate = 16000;
 			hfp_state = HFP_AUDIO;
+			xSemaphoreGive(audio_lock);
 			esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
 			uart_say("evt hfp=audio rate=16000");
 		} else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			hfp_rate = 8000;
 			hfp_state = HFP_AUDIO;
+			xSemaphoreGive(audio_lock);
 			esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
 			uart_say("evt hfp=audio rate=8000");
 		} else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
+			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			if (hfp_state == HFP_AUDIO) {
 				hfp_state = HFP_CONNECTED;
 			}
+			xSemaphoreGive(audio_lock);
 			uart_say("evt hfp=connected");
 		}
 		break;
@@ -276,9 +383,16 @@ static void avrc_ct_cb(esp_avrc_ct_cb_event_t event, esp_avrc_ct_cb_param_t *par
 	(void)param;
 }
 
+void bt_audio_prepare(void)
+{
+	if (!audio_lock) {
+		audio_lock = xSemaphoreCreateMutex();
+	}
+}
+
 int bt_audio_init(void)
 {
-	audio_lock = xSemaphoreCreateMutex();
+	bt_audio_prepare();
 	rx_rb = xRingbufferCreate(RX_RINGBUF_BYTES, RINGBUF_TYPE_NOSPLIT);
 	tx_rb = xRingbufferCreate(TX_RINGBUF_BYTES, RINGBUF_TYPE_BYTEBUF);
 	if (!rx_rb || !tx_rb) {
@@ -301,11 +415,59 @@ int bt_audio_init(void)
 	esp_hf_client_register_callback(hf_client_cb);
 	esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
 	err = esp_hf_client_init();
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	audio_started = (err == ESP_OK);
+	xSemaphoreGive(audio_lock);
 	return (int)err;
+}
+
+void bt_audio_set_chosen(bool active, const uint8_t bda[6])
+{
+	bool started = false;
+	bool has_a2dp = false;
+	bool has_hfp = false;
+	uint8_t cur_a2dp[6];
+	uint8_t cur_hfp[6];
+
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	audio_has_chosen = active && bda != NULL;
+	if (audio_has_chosen) {
+		memcpy(audio_chosen_bda, bda, 6);
+	}
+	started = audio_started;
+	has_a2dp = a2dp_state != A2DP_IDLE;
+	has_hfp = hfp_state != HFP_IDLE;
+	memcpy(cur_a2dp, a2dp_peer, 6);
+	memcpy(cur_hfp, hfp_peer, 6);
+	xSemaphoreGive(audio_lock);
+
+	if (!started || !active) {
+		return;
+	}
+	if (has_a2dp && !peer_allowed(cur_a2dp)) {
+		esp_a2d_sink_disconnect(cur_a2dp);
+	}
+	if (has_hfp && !peer_allowed(cur_hfp)) {
+		esp_hf_client_disconnect(cur_hfp);
+	}
 }
 
 void bt_audio_status(char *out, size_t len)
 {
+	enum a2dp_link_state a_st;
+	enum hfp_link_state h_st;
+	char peer[PROTO_ADDR_LEN + 1] = "none";
+
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	a_st = a2dp_state;
+	h_st = hfp_state;
+	if (h_st != HFP_IDLE) {
+		format_bda(hfp_peer, peer);
+	} else if (a_st != A2DP_IDLE) {
+		format_bda(a2dp_peer, peer);
+	}
+	xSemaphoreGive(audio_lock);
+
 	uint32_t tx_bytes = 0;
 
 	if (tx_rb) {
@@ -314,26 +476,34 @@ void bt_audio_status(char *out, size_t len)
 	}
 	uint32_t rate = hfp_rate ? hfp_rate : 16000u;
 	uint32_t tx_ms = (tx_bytes * 1000u) / (rate * 2u);
+	unsigned long rd = (unsigned long)__atomic_load_n(&rx_drops, __ATOMIC_RELAXED);
+	unsigned long td = (unsigned long)__atomic_load_n(&tx_drops, __ATOMIC_RELAXED);
 
-	snprintf(out, len, "a2dp=%s a2dp_rate=%lu a2dp_ch=%u hfp=%s hfp_rate=%lu rx=%s rx_ch=%d tx_ms=%lu",
-		 a2dp_name(a2dp_state), (unsigned long)a2dp_rate, (unsigned int)a2dp_ch,
-		 hfp_name(hfp_state), (unsigned long)hfp_rate,
-		 rx_name(rx_src), rx_stereo ? 2 : 1, (unsigned long)tx_ms);
+	snprintf(out, len,
+		 "a2dp=%s a2dp_rate=%lu a2dp_ch=%u hfp=%s hfp_rate=%lu rx=%s tx_ms=%lu rx_drop=%lu tx_drop=%lu peer=%s",
+		 a2dp_name(a_st), (unsigned long)a2dp_rate, (unsigned int)a2dp_ch,
+		 hfp_name(h_st), (unsigned long)hfp_rate,
+		 rx_name(rx_src), (unsigned long)tx_ms, rd, td, peer);
 }
 
-int bt_audio_rx(enum proto_audio_src src, bool stereo)
+int bt_audio_rx(enum proto_audio_src src)
 {
 	rx_src = src;
-	rx_stereo = stereo;
 	return 0;
 }
 
 int bt_audio_sco(bool on)
 {
-	if (hfp_state == HFP_IDLE) {
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool connected = audio_started && hfp_state != HFP_IDLE;
+	uint8_t peer[6];
+	memcpy(peer, hfp_peer, 6);
+	xSemaphoreGive(audio_lock);
+
+	if (!connected) {
 		return -ENOTCONN;
 	}
-	esp_err_t err = on ? esp_hf_client_connect_audio(hfp_peer) : esp_hf_client_disconnect_audio(hfp_peer);
+	esp_err_t err = on ? esp_hf_client_connect_audio(peer) : esp_hf_client_disconnect_audio(peer);
 
 	return err == ESP_OK ? 0 : -EIO;
 }
@@ -361,16 +531,32 @@ void bt_audio_push_tx(const uint8_t *pcm, uint16_t len, uint32_t sample_rate)
 	if (!tx_rb || !len) {
 		return;
 	}
-	xRingbufferSend(tx_rb, pcm, len, 0);
+	if (xRingbufferSend(tx_rb, pcm, len, 0) != pdTRUE) {
+		__atomic_fetch_add(&tx_drops, 1u, __ATOMIC_RELAXED);
+	}
 }
 
 int bt_audio_unpair(void)
 {
-	if (a2dp_state != A2DP_IDLE) {
-		esp_a2d_sink_disconnect(a2dp_peer);
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool started = audio_started;
+	bool has_a2dp = a2dp_state != A2DP_IDLE;
+	bool has_hfp = hfp_state != HFP_IDLE;
+	uint8_t cur_a2dp[6];
+	uint8_t cur_hfp[6];
+	memcpy(cur_a2dp, a2dp_peer, 6);
+	memcpy(cur_hfp, hfp_peer, 6);
+	audio_has_chosen = false;
+	xSemaphoreGive(audio_lock);
+
+	if (!started) {
+		return 0;
 	}
-	if (hfp_state != HFP_IDLE) {
-		esp_hf_client_disconnect(hfp_peer);
+	if (has_a2dp) {
+		esp_a2d_sink_disconnect(cur_a2dp);
+	}
+	if (has_hfp) {
+		esp_hf_client_disconnect(cur_hfp);
 	}
 	int count = esp_bt_gap_get_bond_device_num();
 

@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define PROTO_LINE_MAX 256
-#define PROTO_REPLY_MAX 160
+#define PROTO_REPLY_MAX 192
 #ifndef PROTO_VERSION
 #error "PROTO_VERSION comes from firmware/VERSION"
 #endif
@@ -63,7 +63,7 @@ struct proto_ops {
 	int (*use)(int index);
 	/* Optional Bluetooth audio callbacks (A2DP sink + HFP hands-free). */
 	void (*audio_status)(char *out, size_t len);
-	int (*audio_rx)(enum proto_audio_src src, bool stereo);
+	int (*audio_rx)(enum proto_audio_src src);
 	int (*audio_sco)(bool on);
 	int (*audio_tx_clear)(void);
 };

@@ -1,4 +1,5 @@
 #include "bt_hid.h"
+#include "bt_audio.h"
 #include "uart_link.h"
 
 #include <errno.h>
@@ -100,6 +101,7 @@ struct peer_name {
 
 static SemaphoreHandle_t state_lock;
 static esp_hidd_dev_t *hid_dev;
+static bool bt_started;
 static int hid_init_err;
 static bool peer_connected;
 static bool peer_secure;
@@ -286,11 +288,26 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 		}
 		request_fast_interval(param->connect.remote_bda);
 	} else if (event == ESP_GATTS_DISCONNECT_EVT) {
+		bool was_active = false;
+		bool still_connected = false;
+
 		xSemaphoreTake(state_lock, portMAX_DELAY);
-		peer_connected = false;
-		peer_secure = false;
-		interval_units = 0;
+		if (peer_connected && bda_eq(peer_bda, param->disconnect.remote_bda)) {
+			was_active = true;
+			peer_connected = false;
+			peer_secure = false;
+			interval_units = 0;
+		}
+		still_connected = peer_connected;
 		xSemaphoreGive(state_lock);
+
+		if (!was_active) {
+			/* Rejected peer disconnected: esp_hid never saw its connect, so restart adv here. */
+			if (!still_connected) {
+				start_adv();
+			}
+			return;
+		}
 	}
 	esp_hidd_gatts_event_handler(event, gatts_if, param);
 }
@@ -314,10 +331,24 @@ static void ble_hidd_cb(void *handler_args, esp_event_base_t base, int32_t id, v
 	}
 }
 
+void bt_hid_prepare(void)
+{
+	if (!state_lock) {
+		state_lock = xSemaphoreCreateMutex();
+	}
+	load_names();
+}
+
+void bt_hid_set_init_err(int err)
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	hid_init_err = err;
+	xSemaphoreGive(state_lock);
+}
+
 int bt_hid_init(const char *chip_id)
 {
-	state_lock = xSemaphoreCreateMutex();
-	load_names();
+	bt_hid_prepare();
 	hid_cfg.serial_number = chip_id;
 
 	esp_err_t err = esp_ble_gap_register_callback(ble_gap_cb);
@@ -344,8 +375,11 @@ int bt_hid_init(const char *chip_id)
 		esp_hidd_dev_battery_set(hid_dev, 100);
 		err = esp_ble_gap_config_adv_data(&adv_data);
 	}
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bt_started = (err == ESP_OK);
 	hid_init_err = (int)err;
-	return hid_init_err;
+	xSemaphoreGive(state_lock);
+	return (int)err;
 }
 
 int bt_hid_ready(void)
@@ -381,9 +415,43 @@ int bt_hid_send(enum proto_report report, const uint8_t *data, size_t len)
 	return -ENOMEM;
 }
 
+bool bt_hid_is_bonded(const uint8_t bda[6])
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool started = bt_started;
+	xSemaphoreGive(state_lock);
+
+	if (!started) {
+		return false;
+	}
+	int count = esp_ble_get_bond_device_num();
+
+	if (count <= 0) {
+		return false;
+	}
+	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return false;
+	}
+	bool found = false;
+
+	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+		for (int i = 0; i < count; i++) {
+			if (bda_eq(list[i].bd_addr, bda)) {
+				found = true;
+				break;
+			}
+		}
+	}
+	free(list);
+	return found;
+}
+
 int bt_hid_unpair(void)
 {
 	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool started = bt_started;
 	bool conn = peer_connected;
 	uint8_t active[6];
 	memcpy(active, peer_bda, 6);
@@ -392,6 +460,10 @@ int bt_hid_unpair(void)
 	save_names();
 	xSemaphoreGive(state_lock);
 
+	bt_audio_set_chosen(false, NULL);
+	if (!started) {
+		return 0;
+	}
 	if (conn) {
 		esp_ble_gap_disconnect(active);
 	}
@@ -418,11 +490,12 @@ void bt_hid_status(char *out, size_t len)
 	bool conn = peer_connected;
 	unsigned int sec = peer_secure ? 2u : 0u;
 	uint16_t itvl = interval_units;
+	int init_err = hid_init_err;
 	xSemaphoreGive(state_lock);
 
 	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u",
 		 conn ? "yes" : "no", sec, (unsigned int)(itvl * 125u / 100u),
-		 hid_init_err, (unsigned int)(esp_timer_get_time() / 1000000LL));
+		 init_err, (unsigned int)(esp_timer_get_time() / 1000000LL));
 }
 
 void bt_hid_hosts(struct proto_hosts *out)
@@ -430,6 +503,13 @@ void bt_hid_hosts(struct proto_hosts *out)
 	memset(out, 0, sizeof(*out));
 	out->chosen = -1;
 	out->connected = -1;
+
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool started = bt_started;
+	xSemaphoreGive(state_lock);
+	if (!started) {
+		return;
+	}
 
 	int count = esp_ble_get_bond_device_num();
 
@@ -463,15 +543,23 @@ void bt_hid_hosts(struct proto_hosts *out)
 
 int bt_hid_use(int index)
 {
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool started = bt_started;
 	if (index < 0) {
-		xSemaphoreTake(state_lock, portMAX_DELAY);
 		has_chosen = false;
+		bool need_adv = started && !peer_connected;
 		xSemaphoreGive(state_lock);
-		if (!peer_connected) {
+		bt_audio_set_chosen(false, NULL);
+		if (need_adv) {
 			start_adv();
 		}
 		return 0;
 	}
+	xSemaphoreGive(state_lock);
+	if (!started) {
+		return -ENOTCONN;
+	}
+
 	int count = esp_ble_get_bond_device_num();
 
 	if (index >= count || count <= 0) {
@@ -486,19 +574,25 @@ int bt_hid_use(int index)
 
 	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK && index < count) {
 		bool drop = false;
+		bool need_adv = false;
 		uint8_t active[6];
+		uint8_t target[6];
 
+		memcpy(target, list[index].bd_addr, 6);
 		xSemaphoreTake(state_lock, portMAX_DELAY);
 		has_chosen = true;
-		memcpy(chosen_bda, list[index].bd_addr, 6);
+		memcpy(chosen_bda, target, 6);
 		if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
 			drop = true;
 			memcpy(active, peer_bda, 6);
+		} else if (!peer_connected) {
+			need_adv = true;
 		}
 		xSemaphoreGive(state_lock);
+		bt_audio_set_chosen(true, target);
 		if (drop) {
 			esp_ble_gap_disconnect(active);
-		} else if (!peer_connected) {
+		} else if (need_adv) {
 			start_adv();
 		}
 		err = 0;

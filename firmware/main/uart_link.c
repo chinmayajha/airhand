@@ -1,23 +1,30 @@
 #include "uart_link.h"
 #include "frame.h"
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "soc/uart_pins.h"
 
 #define UART_PORT       UART_NUM_0
-#define UART_RX_BUF     4096
+#define UART_RX_BUF     8192
 #define UART_TX_BUF     4096
 #define RX_READ_CHUNK   256
 #define RX_TASK_STACK   4096
 #define RX_TASK_PRIO    6
+#define CMD_TASK_STACK  4096
+#define CMD_TASK_PRIO   5
+#define CMD_QUEUE_LEN   8
 
 static SemaphoreHandle_t tx_lock;
+static QueueHandle_t cmd_queue;
 static const struct proto_ops *proto_ops_ref;
 static uart_audio_tx_cb audio_tx_cb;
 
@@ -57,16 +64,38 @@ void uart_send_audio(uint8_t chan, uint8_t meta, const uint8_t *pcm, uint16_t le
 	}
 }
 
+static void reply_busy(const char *line)
+{
+	while (*line == ' ') {
+		line++;
+	}
+	const char *space = strchr(line, ' ');
+	size_t id_len = space ? (size_t)(space - line) : 0;
+	bool numeric = id_len > 0 && id_len <= 10;
+
+	for (size_t i = 0; numeric && i < id_len; i++) {
+		numeric = isdigit((unsigned char)line[i]) != 0;
+	}
+	if (numeric) {
+		uart_say("%.*s err busy", (int)id_len, line);
+	} else {
+		uart_say("0 err busy");
+	}
+}
+
+/* Never run blocking proto commands in uart_rx_task so audio TX frames keep draining at line rate. */
 static void on_line(const char *line, void *ctx)
 {
 	(void)ctx;
-	if (!proto_ops_ref) {
+	if (!cmd_queue || !proto_ops_ref) {
 		return;
 	}
-	const char *reply = proto_handle(proto_ops_ref, line);
+	char item[FRAME_LINE_MAX + 1];
 
-	if (*reply) {
-		uart_say("%s", reply);
+	strncpy(item, line, FRAME_LINE_MAX);
+	item[FRAME_LINE_MAX] = '\0';
+	if (xQueueSend(cmd_queue, item, 0) != pdTRUE) {
+		reply_busy(item);
 	}
 }
 
@@ -75,6 +104,22 @@ static void on_frame(uint8_t chan, uint8_t meta, const uint8_t *payload, uint16_
 	(void)ctx;
 	if (chan == FRAME_CHAN_HFP_TX && audio_tx_cb && len > 0) {
 		audio_tx_cb(payload, len, frame_rate_hz(meta & FRAME_META_RATE_MASK));
+	}
+}
+
+static void uart_cmd_task(void *arg)
+{
+	(void)arg;
+	char line[FRAME_LINE_MAX + 1];
+
+	for (;;) {
+		if (xQueueReceive(cmd_queue, line, portMAX_DELAY) == pdTRUE && proto_ops_ref) {
+			const char *reply = proto_handle(proto_ops_ref, line);
+
+			if (*reply) {
+				uart_say("%s", reply);
+			}
+		}
 	}
 }
 
@@ -99,6 +144,7 @@ void uart_link_init(const struct proto_ops *ops, uart_audio_tx_cb on_audio_tx)
 	proto_ops_ref = ops;
 	audio_tx_cb = on_audio_tx;
 	tx_lock = xSemaphoreCreateMutex();
+	cmd_queue = xQueueCreate(CMD_QUEUE_LEN, FRAME_LINE_MAX + 1);
 
 	const uart_config_t cfg = {
 		.baud_rate = AIRHAND_UART_BAUD,
@@ -110,10 +156,12 @@ void uart_link_init(const struct proto_ops *ops, uart_audio_tx_cb on_audio_tx)
 	};
 	uart_driver_install(UART_PORT, UART_RX_BUF, UART_TX_BUF, 0, NULL, 0);
 	uart_param_config(UART_PORT, &cfg);
+	uart_set_pin(UART_PORT, U0TXD_GPIO_NUM, U0RXD_GPIO_NUM, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 	uart_flush_input(UART_PORT);
 }
 
 void uart_link_start(void)
 {
+	xTaskCreatePinnedToCore(uart_cmd_task, "uart_cmd", CMD_TASK_STACK, NULL, CMD_TASK_PRIO, NULL, 1);
 	xTaskCreatePinnedToCore(uart_rx_task, "uart_rx", RX_TASK_STACK, NULL, RX_TASK_PRIO, NULL, 1);
 }

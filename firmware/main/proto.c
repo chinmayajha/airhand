@@ -647,7 +647,7 @@ static const char *cmd_numbers(struct run *r, char *args)
 static const char *cmd_reset(const struct proto_ops *ops)
 {
 	if (ops->audio_rx) {
-		ops->audio_rx(AUDIO_SRC_OFF, false);
+		ops->audio_rx(AUDIO_SRC_OFF);
 	}
 	if (ops->audio_tx_clear) {
 		ops->audio_tx_clear();
@@ -771,36 +771,23 @@ static const struct {
 
 static const char *cmd_audio_rx(const struct proto_ops *ops, const char *args)
 {
-	char src_word[16] = {0};
-	char mode_word[16] = {0};
-	int n = sscanf(args, "%15s %15s", src_word, mode_word);
-
-	if (n < 1 || !ops->audio_rx) {
-		return "err bad args";
+	if (!ops->audio_rx) {
+		return "err unsupported audio";
 	}
 	enum proto_audio_src src;
 
-	if (strcmp(src_word, "off") == 0) {
+	if (strcmp(args, "off") == 0) {
 		src = AUDIO_SRC_OFF;
-	} else if (strcmp(src_word, "auto") == 0) {
+	} else if (strcmp(args, "auto") == 0) {
 		src = AUDIO_SRC_AUTO;
-	} else if (strcmp(src_word, "a2dp") == 0) {
+	} else if (strcmp(args, "a2dp") == 0) {
 		src = AUDIO_SRC_A2DP;
-	} else if (strcmp(src_word, "hfp") == 0) {
+	} else if (strcmp(args, "hfp") == 0) {
 		src = AUDIO_SRC_HFP;
 	} else {
 		return "err bad args";
 	}
-	bool stereo = false;
-
-	if (n == 2) {
-		if (strcmp(mode_word, "stereo") == 0) {
-			stereo = true;
-		} else if (strcmp(mode_word, "mono") != 0) {
-			return "err bad args";
-		}
-	}
-	return done(ops->audio_rx(src, stereo));
+	return done(ops->audio_rx(src));
 }
 
 static const char *cmd_audio(const struct proto_ops *ops, const char *args)
