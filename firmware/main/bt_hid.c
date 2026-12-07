@@ -327,6 +327,27 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 	}
 }
 
+void __real_smp_check_auth_req(void *cb, void *data);
+void __real_btm_sec_clear_ble_keys(void *dev_rec);
+static bool link_encrypted_step;
+
+/* debt: ESP-IDF v5.5.6 erases a bonded peer's LE keys from RAM each time that peer encrypts the link again, so
+ * its next address does not resolve until a restart. v5.5.5 has no erase in this step and later branches erase
+ * only after a new pairing, whose key distribution replaces the keys anyway. Remove both wraps when the build
+ * moves off v5.5.6. */
+void __wrap_smp_check_auth_req(void *cb, void *data)
+{
+	link_encrypted_step = true;
+	__real_smp_check_auth_req(cb, data);
+	link_encrypted_step = false;
+}
+
+void __wrap_btm_sec_clear_ble_keys(void *dev_rec)
+{
+	if (!link_encrypted_step) {
+		__real_btm_sec_clear_ble_keys(dev_rec);
+	}
+}
 static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
 	if (event == ESP_GATTS_CONNECT_EVT) {
