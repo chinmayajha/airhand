@@ -9,6 +9,7 @@
 
 #include "esp_bt_defs.h"
 #include "esp_gap_ble_api.h"
+#include "esp_mac.h"
 #include "esp_gatts_api.h"
 #include "esp_hid_common.h"
 #include "esp_hidd.h"
@@ -132,7 +133,7 @@ static esp_ble_adv_params_t adv_params = {
 	.adv_int_min       = 0x0020, /* 20 ms */
 	.adv_int_max       = 0x0030, /* 30 ms */
 	.adv_type          = ADV_TYPE_IND,
-	.own_addr_type     = BLE_ADDR_TYPE_PUBLIC,
+	.own_addr_type     = BLE_ADDR_TYPE_RANDOM,
 	.channel_map       = ADV_CHNL_ALL,
 	.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
@@ -211,6 +212,41 @@ static void lookup_name(const uint8_t bda[6], char out[PROTO_NAME_MAX + 1])
 	}
 }
 
+/* A phone connects from a rotating private address; the identity address it sent at bonding is the one that lasts,
+ * and the one its Classic side pairs from. */
+static const uint8_t *identity_addr(const esp_ble_bond_dev_t *dev)
+{
+	return (dev->bond_key.key_mask & ESP_LE_KEY_PID) ? dev->bond_key.pid_key.static_addr : dev->bd_addr;
+}
+
+static bool peer_identity(const uint8_t bda[6], uint8_t out[6])
+{
+	int count = esp_ble_get_bond_device_num();
+
+	if (count <= 0) {
+		return false;
+	}
+	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return false;
+	}
+	bool found = false;
+
+	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+		for (int i = 0; i < count && !found; i++) {
+			const uint8_t *identity = identity_addr(&list[i]);
+
+			if (bda_eq(list[i].bd_addr, bda) || bda_eq(identity, bda)) {
+				memcpy(out, identity, 6);
+				found = true;
+			}
+		}
+	}
+	free(list);
+	return found;
+}
+
 static void start_adv(void)
 {
 	esp_err_t err = esp_ble_gap_start_advertising(&adv_params);
@@ -251,7 +287,12 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 		peer_secure = param->ble_security.auth_cmpl.success;
 		xSemaphoreGive(state_lock);
 		if (param->ble_security.auth_cmpl.success) {
+			uint8_t identity[6];
+
 			uart_say("evt security sec=2");
+			if (peer_identity(param->ble_security.auth_cmpl.bd_addr, identity)) {
+				bt_audio_follow(identity);
+			}
 		} else {
 			uart_say("evt security_failed err=%u", param->ble_security.auth_cmpl.fail_reason);
 		}
@@ -373,6 +414,13 @@ int bt_hid_init(const char *chip_id)
 	}
 	if (err == ESP_OK) {
 		esp_hidd_dev_battery_set(hid_dev, 100);
+		/* On the Classic address an iPhone pairs only the audio side and never lists the keyboard, so LE takes a
+		 * static random address of its own (top two bits set). */
+		uint8_t rand_addr[6];
+
+		esp_read_mac(rand_addr, ESP_MAC_BT);
+		rand_addr[0] |= 0xC0;
+		esp_ble_gap_set_rand_addr(rand_addr);
 		err = esp_ble_gap_config_adv_data(&adv_data);
 	}
 	xSemaphoreTake(state_lock, portMAX_DELAY);
@@ -527,8 +575,10 @@ void bt_hid_hosts(struct proto_hosts *out)
 
 		out->count = n;
 		for (int i = 0; i < n; i++) {
-			format_bda(list[i].bd_addr, out->list[i].addr);
-			lookup_name(list[i].bd_addr, out->list[i].name);
+			const uint8_t *identity = identity_addr(&list[i]);
+
+			format_bda(identity, out->list[i].addr);
+			lookup_name(identity, out->list[i].name);
 			if (has_chosen && bda_eq(chosen_bda, list[i].bd_addr)) {
 				out->chosen = i;
 			}
@@ -578,7 +628,10 @@ int bt_hid_use(int index)
 		uint8_t active[6];
 		uint8_t target[6];
 
+		uint8_t target_identity[6];
+
 		memcpy(target, list[index].bd_addr, 6);
+		memcpy(target_identity, identity_addr(&list[index]), 6);
 		xSemaphoreTake(state_lock, portMAX_DELAY);
 		has_chosen = true;
 		memcpy(chosen_bda, target, 6);
@@ -589,7 +642,7 @@ int bt_hid_use(int index)
 			need_adv = true;
 		}
 		xSemaphoreGive(state_lock);
-		bt_audio_set_chosen(true, target);
+		bt_audio_set_chosen(true, target_identity);
 		if (drop) {
 			esp_ble_gap_disconnect(active);
 		} else if (need_adv) {
