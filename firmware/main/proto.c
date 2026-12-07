@@ -646,6 +646,12 @@ static const char *cmd_numbers(struct run *r, char *args)
 
 static const char *cmd_reset(const struct proto_ops *ops)
 {
+	if (ops->audio_rx) {
+		ops->audio_rx(AUDIO_SRC_OFF, false);
+	}
+	if (ops->audio_tx_clear) {
+		ops->audio_tx_clear();
+	}
 	if (ops->hid_init_err || ops->ready()) {
 		return "ok";
 	}
@@ -763,12 +769,75 @@ static const struct {
 	{"", cmd_numbers},
 };
 
+static const char *cmd_audio_rx(const struct proto_ops *ops, const char *args)
+{
+	char src_word[16] = {0};
+	char mode_word[16] = {0};
+	int n = sscanf(args, "%15s %15s", src_word, mode_word);
+
+	if (n < 1 || !ops->audio_rx) {
+		return "err bad args";
+	}
+	enum proto_audio_src src;
+
+	if (strcmp(src_word, "off") == 0) {
+		src = AUDIO_SRC_OFF;
+	} else if (strcmp(src_word, "auto") == 0) {
+		src = AUDIO_SRC_AUTO;
+	} else if (strcmp(src_word, "a2dp") == 0) {
+		src = AUDIO_SRC_A2DP;
+	} else if (strcmp(src_word, "hfp") == 0) {
+		src = AUDIO_SRC_HFP;
+	} else {
+		return "err bad args";
+	}
+	bool stereo = false;
+
+	if (n == 2) {
+		if (strcmp(mode_word, "stereo") == 0) {
+			stereo = true;
+		} else if (strcmp(mode_word, "mono") != 0) {
+			return "err bad args";
+		}
+	}
+	return done(ops->audio_rx(src, stereo));
+}
+
+static const char *cmd_audio(const struct proto_ops *ops, const char *args)
+{
+	static char data[PROTO_REPLY_MAX];
+
+	if (strcmp(args, "status") == 0) {
+		char st[PROTO_REPLY_MAX - 4] = "a2dp=idle hfp=idle";
+
+		if (ops->audio_status) {
+			ops->audio_status(st, sizeof(st));
+		}
+		snprintf(data, sizeof(data), "ok %s", st);
+		return data;
+	}
+	if (strncmp(args, "rx ", 3) == 0) {
+		return cmd_audio_rx(ops, args + 3);
+	}
+	if (strcmp(args, "sco on") == 0 || strcmp(args, "sco off") == 0) {
+		if (!ops->audio_sco) {
+			return "err unsupported audio";
+		}
+		int err = ops->audio_sco(args[4] == 'o' && args[5] == 'n');
+
+		return err == -ENOTCONN ? "err not connected" : done(err);
+	}
+	if (strcmp(args, "tx clear") == 0) {
+		return ops->audio_tx_clear ? done(ops->audio_tx_clear()) : "ok";
+	}
+	return "err bad args";
+}
+
 static const char *dispatch(const struct proto_ops *ops, const char *verb, char *args)
 {
 	static char data[PROTO_REPLY_MAX];
 
 	if (strcmp(verb, "version") == 0) {
-		ops->confirm();
 		snprintf(data, sizeof(data), "ok airhand %s id=%s", PROTO_VERSION, ops->chip_id);
 		return data;
 	}
@@ -781,9 +850,6 @@ static const char *dispatch(const struct proto_ops *ops, const char *verb, char 
 	}
 	if (strcmp(verb, "unpair") == 0) {
 		return done(ops->unpair());
-	}
-	if (strcmp(verb, "update") == 0) {
-		return done(ops->update());
 	}
 	if (strcmp(verb, "reset") == 0) {
 		return cmd_reset(ops);
@@ -802,6 +868,9 @@ static const char *dispatch(const struct proto_ops *ops, const char *verb, char 
 	}
 	if (strcmp(verb, "use") == 0) {
 		return cmd_use(ops, args);
+	}
+	if (strcmp(verb, "audio") == 0) {
+		return cmd_audio(ops, args);
 	}
 	for (size_t i = 0; i < sizeof(report_verbs) / sizeof(report_verbs[0]); i++) {
 		if (strcmp(report_verbs[i].verb, verb) == 0) {

@@ -1,0 +1,508 @@
+#include "bt_hid.h"
+#include "uart_link.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_bt_defs.h"
+#include "esp_gap_ble_api.h"
+#include "esp_gatts_api.h"
+#include "esp_hid_common.h"
+#include "esp_hidd.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+
+#define DEVICE_NAME "airhand"
+#define SEND_TRIES  10
+#define SEND_RETRY_MS 5
+#define NVS_NS      "airhand"
+#define NVS_NAMES   "peer_names"
+
+enum report_id { ID_KEYS = 1, ID_MOUSE, ID_CONSUMER, ID_POINTER, ID_TOUCH, ID_WIN8 };
+
+/*
+ * Exact HID report descriptor from airhand v0.1.7:
+ * keyboard, relative mouse + wheel/pan, consumer control, absolute pointer (iOS),
+ * single-finger touch screen (Android) + Windows 8 vendor feature report so Android keeps a cursor.
+ */
+static const uint8_t hid_descriptor[] = {
+	/* Keyboard: modifiers, reserved, 6 keys up to F24. */
+	0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, ID_KEYS,
+	0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+	0x95, 0x01, 0x75, 0x08, 0x81, 0x01,
+	0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x73, 0x05, 0x07, 0x19, 0x00, 0x29, 0x73, 0x81, 0x00,
+	0xC0,
+
+	/* Relative mouse: 3 buttons + 5 pad bits, dx, dy, wheel, horizontal pan. */
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, ID_MOUSE, 0x09, 0x01, 0xA1, 0x00,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+	0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+	0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+	0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06,
+	0xC0, 0xC0,
+
+	/* Consumer control: one 16-bit usage up to 0x3FF. */
+	0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, ID_CONSUMER,
+	0x15, 0x00, 0x26, 0xFF, 0x03, 0x19, 0x00, 0x2A, 0xFF, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x00,
+	0xC0,
+
+	/* Absolute pointer: 3 buttons + 5 pad bits, X and Y 0..32767. */
+	0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, ID_POINTER, 0x09, 0x01, 0xA1, 0x00,
+	0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+	0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+	0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+	0xC0, 0xC0,
+
+	/* Touch screen (one finger) + Win8 feature report 0xFF0000C6. */
+	0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01, 0x85, ID_TOUCH, 0x09, 0x22, 0xA1, 0x02,
+	0x09, 0x42, 0x09, 0x32, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
+	0x95, 0x06, 0x81, 0x01,
+	0x09, 0x51, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+	0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02,
+	0xC0,
+	0x05, 0x0D, 0x09, 0x54, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+	0x85, ID_WIN8, 0x06, 0x00, 0xFF, 0x09, 0xC6, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x01, 0xB1, 0x02,
+	0xC0,
+};
+
+static const uint8_t report_ids[] = {
+	[REP_KEYS]     = ID_KEYS,
+	[REP_MOUSE]    = ID_MOUSE,
+	[REP_CONSUMER] = ID_CONSUMER,
+	[REP_POINTER]  = ID_POINTER,
+	[REP_TOUCH]    = ID_TOUCH,
+};
+
+static esp_hid_raw_report_map_t report_maps[] = {
+	{.data = hid_descriptor, .len = sizeof(hid_descriptor)},
+};
+
+static esp_hid_device_config_t hid_cfg = {
+	.vendor_id         = 0x2FE3,
+	.product_id        = 0x0005,
+	.version           = 0x0200,
+	.device_name       = DEVICE_NAME,
+	.manufacturer_name = "airhand",
+	.serial_number     = "ESP32",
+	.report_maps       = report_maps,
+	.report_maps_len   = 1,
+};
+
+struct peer_name {
+	uint8_t bda[6];
+	char name[PROTO_NAME_MAX + 1];
+};
+
+static SemaphoreHandle_t state_lock;
+static esp_hidd_dev_t *hid_dev;
+static int hid_init_err;
+static bool peer_connected;
+static bool peer_secure;
+static uint8_t peer_bda[6];
+static uint16_t interval_units;
+static bool has_chosen;
+static uint8_t chosen_bda[6];
+static struct peer_name saved_names[PROTO_HOSTS_MAX];
+
+static const uint8_t hids_uuid128[16] = {
+	0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
+	0x00, 0x10, 0x00, 0x00, 0x12, 0x18, 0x00, 0x00,
+};
+
+static esp_ble_adv_data_t adv_data = {
+	.set_scan_rsp        = false,
+	.include_name        = true,
+	.include_txpower     = false,
+	.min_interval        = 0x000C, /* 15 ms */
+	.max_interval        = 0x0018, /* 30 ms */
+	.appearance          = ESP_HID_APPEARANCE_GENERIC,
+	.service_uuid_len    = sizeof(hids_uuid128),
+	.p_service_uuid      = (uint8_t *)hids_uuid128,
+	.flag                = ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT,
+};
+
+static esp_ble_adv_params_t adv_params = {
+	.adv_int_min       = 0x0020, /* 20 ms */
+	.adv_int_max       = 0x0030, /* 30 ms */
+	.adv_type          = ADV_TYPE_IND,
+	.own_addr_type     = BLE_ADDR_TYPE_PUBLIC,
+	.channel_map       = ADV_CHNL_ALL,
+	.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
+};
+
+static void format_bda(const uint8_t bda[6], char out[PROTO_ADDR_LEN + 1])
+{
+	snprintf(out, PROTO_ADDR_LEN + 1, "%02X:%02X:%02X:%02X:%02X:%02X",
+		 bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+static bool bda_eq(const uint8_t a[6], const uint8_t b[6])
+{
+	return memcmp(a, b, 6) == 0;
+}
+
+static void load_names(void)
+{
+	nvs_handle_t h;
+
+	if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+		return;
+	}
+	size_t sz = sizeof(saved_names);
+	nvs_get_blob(h, NVS_NAMES, saved_names, &sz);
+	nvs_close(h);
+}
+
+static void save_names(void)
+{
+	nvs_handle_t h;
+
+	if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+		return;
+	}
+	nvs_set_blob(h, NVS_NAMES, saved_names, sizeof(saved_names));
+	nvs_commit(h);
+	nvs_close(h);
+}
+
+void bt_hid_record_peer_name(const uint8_t bda[6], const char *name)
+{
+	if (!name || !*name || !state_lock) {
+		return;
+	}
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	int slot = -1;
+
+	for (int i = 0; i < PROTO_HOSTS_MAX; i++) {
+		if (bda_eq(saved_names[i].bda, bda)) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && !saved_names[i].name[0]) {
+			slot = i;
+		}
+	}
+	if (slot < 0) {
+		slot = PROTO_HOSTS_MAX - 1;
+	}
+	memcpy(saved_names[slot].bda, bda, 6);
+	strncpy(saved_names[slot].name, name, PROTO_NAME_MAX);
+	saved_names[slot].name[PROTO_NAME_MAX] = '\0';
+	save_names();
+	xSemaphoreGive(state_lock);
+}
+
+static void lookup_name(const uint8_t bda[6], char out[PROTO_NAME_MAX + 1])
+{
+	out[0] = '\0';
+	for (int i = 0; i < PROTO_HOSTS_MAX; i++) {
+		if (saved_names[i].name[0] && bda_eq(saved_names[i].bda, bda)) {
+			strncpy(out, saved_names[i].name, PROTO_NAME_MAX);
+			out[PROTO_NAME_MAX] = '\0';
+			return;
+		}
+	}
+}
+
+static void start_adv(void)
+{
+	esp_err_t err = esp_ble_gap_start_advertising(&adv_params);
+
+	if (err == ESP_OK) {
+		uart_say("evt ready adv=on");
+	} else {
+		uart_say("evt ready adv=failed err=%d", (int)err);
+	}
+}
+
+static void request_fast_interval(const uint8_t bda[6])
+{
+	esp_ble_conn_update_params_t params = {0};
+
+	memcpy(params.bda, bda, 6);
+	params.min_int = 0x000C; /* 15 ms — accepted by iOS and Android */
+	params.max_int = 0x000C;
+	params.latency = 0;
+	params.timeout = 400;    /* 4000 ms */
+	esp_ble_gap_update_conn_params(&params);
+}
+
+static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
+{
+	switch (event) {
+	case ESP_GAP_BLE_ADV_DATA_SET_COMPLETE_EVT:
+		start_adv();
+		break;
+	case ESP_GAP_BLE_SEC_REQ_EVT:
+		esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
+		break;
+	case ESP_GAP_BLE_NC_REQ_EVT:
+		esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, true);
+		break;
+	case ESP_GAP_BLE_AUTH_CMPL_EVT:
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		peer_secure = param->ble_security.auth_cmpl.success;
+		xSemaphoreGive(state_lock);
+		if (param->ble_security.auth_cmpl.success) {
+			uart_say("evt security sec=2");
+		} else {
+			uart_say("evt security_failed err=%u", param->ble_security.auth_cmpl.fail_reason);
+		}
+		break;
+	case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+		interval_units = param->update_conn_params.conn_int;
+		uart_say("evt params interval_ms=%u.%02u latency=%u timeout_ms=%u",
+			 interval_units * 125u / 100u, interval_units * 125u % 100u,
+			 param->update_conn_params.latency, param->update_conn_params.timeout * 10u);
+		break;
+	default:
+		break;
+	}
+}
+
+static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
+{
+	if (event == ESP_GATTS_CONNECT_EVT) {
+		bool reject = false;
+
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		if (has_chosen && !bda_eq(chosen_bda, param->connect.remote_bda)) {
+			reject = true;
+		} else if (!peer_connected) {
+			peer_connected = true;
+			peer_secure = false;
+			memcpy(peer_bda, param->connect.remote_bda, 6);
+		}
+		xSemaphoreGive(state_lock);
+
+		if (reject) {
+			esp_ble_gap_disconnect(param->connect.remote_bda);
+			return;
+		}
+		request_fast_interval(param->connect.remote_bda);
+	} else if (event == ESP_GATTS_DISCONNECT_EVT) {
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		peer_connected = false;
+		peer_secure = false;
+		interval_units = 0;
+		xSemaphoreGive(state_lock);
+	}
+	esp_hidd_gatts_event_handler(event, gatts_if, param);
+}
+
+static void ble_hidd_cb(void *handler_args, esp_event_base_t base, int32_t id, void *event_data)
+{
+	(void)handler_args;
+	(void)base;
+	esp_hidd_event_data_t *param = (esp_hidd_event_data_t *)event_data;
+
+	switch ((esp_hidd_event_t)id) {
+	case ESP_HIDD_CONNECT_EVENT:
+		uart_say("evt connected");
+		break;
+	case ESP_HIDD_DISCONNECT_EVENT:
+		uart_say("evt disconnected reason=0x%02x", param->disconnect.reason);
+		start_adv();
+		break;
+	default:
+		break;
+	}
+}
+
+int bt_hid_init(const char *chip_id)
+{
+	state_lock = xSemaphoreCreateMutex();
+	load_names();
+	hid_cfg.serial_number = chip_id;
+
+	esp_err_t err = esp_ble_gap_register_callback(ble_gap_cb);
+
+	if (err == ESP_OK) {
+		err = esp_ble_gatts_register_callback(ble_gatts_cb);
+	}
+	if (err == ESP_OK) {
+		esp_ble_gap_set_device_name(DEVICE_NAME);
+		esp_ble_auth_req_t auth = ESP_LE_AUTH_REQ_SC_BOND;
+		esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
+		uint8_t key_size = 16;
+		uint8_t init_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+		uint8_t rsp_key = ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK;
+
+		esp_ble_gap_set_security_param(ESP_BLE_SM_AUTHEN_REQ_MODE, &auth, sizeof(auth));
+		esp_ble_gap_set_security_param(ESP_BLE_SM_IOCAP_MODE, &iocap, sizeof(iocap));
+		esp_ble_gap_set_security_param(ESP_BLE_SM_MAX_KEY_SIZE, &key_size, sizeof(key_size));
+		esp_ble_gap_set_security_param(ESP_BLE_SM_SET_INIT_KEY, &init_key, sizeof(init_key));
+		esp_ble_gap_set_security_param(ESP_BLE_SM_SET_RSP_KEY, &rsp_key, sizeof(rsp_key));
+		err = esp_hidd_dev_init(&hid_cfg, ESP_HID_TRANSPORT_BLE, ble_hidd_cb, &hid_dev);
+	}
+	if (err == ESP_OK) {
+		esp_hidd_dev_battery_set(hid_dev, 100);
+		err = esp_ble_gap_config_adv_data(&adv_data);
+	}
+	hid_init_err = (int)err;
+	return hid_init_err;
+}
+
+int bt_hid_ready(void)
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool conn = peer_connected && hid_dev && esp_hidd_dev_connected(hid_dev);
+	bool sec = peer_secure;
+	xSemaphoreGive(state_lock);
+
+	if (!conn) {
+		return -ENOTCONN;
+	}
+	return sec ? 0 : -EACCES;
+}
+
+int bt_hid_send(enum proto_report report, const uint8_t *data, size_t len)
+{
+	if (!hid_dev || !esp_hidd_dev_connected(hid_dev)) {
+		return -ENOTCONN;
+	}
+	uint8_t buf[KEYS_LEN];
+
+	if (len > sizeof(buf)) {
+		return -EINVAL;
+	}
+	memcpy(buf, data, len);
+	for (int attempt = 0; attempt < SEND_TRIES; attempt++) {
+		if (esp_hidd_dev_input_set(hid_dev, 0, report_ids[report], buf, len) == ESP_OK) {
+			return 0;
+		}
+		vTaskDelay(pdMS_TO_TICKS(SEND_RETRY_MS));
+	}
+	return -ENOMEM;
+}
+
+int bt_hid_unpair(void)
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool conn = peer_connected;
+	uint8_t active[6];
+	memcpy(active, peer_bda, 6);
+	has_chosen = false;
+	memset(saved_names, 0, sizeof(saved_names));
+	save_names();
+	xSemaphoreGive(state_lock);
+
+	if (conn) {
+		esp_ble_gap_disconnect(active);
+	}
+	int count = esp_ble_get_bond_device_num();
+
+	if (count > 0) {
+		esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+		if (list) {
+			if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+				for (int i = 0; i < count; i++) {
+					esp_ble_remove_bond_device(list[i].bd_addr);
+				}
+			}
+			free(list);
+		}
+	}
+	return 0;
+}
+
+void bt_hid_status(char *out, size_t len)
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool conn = peer_connected;
+	unsigned int sec = peer_secure ? 2u : 0u;
+	uint16_t itvl = interval_units;
+	xSemaphoreGive(state_lock);
+
+	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u",
+		 conn ? "yes" : "no", sec, (unsigned int)(itvl * 125u / 100u),
+		 hid_init_err, (unsigned int)(esp_timer_get_time() / 1000000LL));
+}
+
+void bt_hid_hosts(struct proto_hosts *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->chosen = -1;
+	out->connected = -1;
+
+	int count = esp_ble_get_bond_device_num();
+
+	if (count <= 0) {
+		return;
+	}
+	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return;
+	}
+	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		int n = count < PROTO_HOSTS_MAX ? count : PROTO_HOSTS_MAX;
+
+		out->count = n;
+		for (int i = 0; i < n; i++) {
+			format_bda(list[i].bd_addr, out->list[i].addr);
+			lookup_name(list[i].bd_addr, out->list[i].name);
+			if (has_chosen && bda_eq(chosen_bda, list[i].bd_addr)) {
+				out->chosen = i;
+			}
+			if (peer_connected && bda_eq(peer_bda, list[i].bd_addr)) {
+				out->connected = i;
+			}
+		}
+		xSemaphoreGive(state_lock);
+	}
+	free(list);
+}
+
+int bt_hid_use(int index)
+{
+	if (index < 0) {
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		has_chosen = false;
+		xSemaphoreGive(state_lock);
+		if (!peer_connected) {
+			start_adv();
+		}
+		return 0;
+	}
+	int count = esp_ble_get_bond_device_num();
+
+	if (index >= count || count <= 0) {
+		return -ENOENT;
+	}
+	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return -ENOMEM;
+	}
+	int err = -ENOENT;
+
+	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK && index < count) {
+		bool drop = false;
+		uint8_t active[6];
+
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		has_chosen = true;
+		memcpy(chosen_bda, list[index].bd_addr, 6);
+		if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
+			drop = true;
+			memcpy(active, peer_bda, 6);
+		}
+		xSemaphoreGive(state_lock);
+		if (drop) {
+			esp_ble_gap_disconnect(active);
+		} else if (!peer_connected) {
+			start_adv();
+		}
+		err = 0;
+	}
+	free(list);
+	return err;
+}
