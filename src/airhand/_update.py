@@ -54,16 +54,11 @@ def update(
     parts = _load_bundle(Path(firmware).read_bytes() if firmware is not None else shipped_firmware())
     target = image_version(parts["airhand.bin"])
     device = port or _resolve_port(serial)
-    current = _skip_if_current(device, target) if (firmware is None and not force) else None
-    if current is not None:
+    current = running_identity(device)
+    if firmware is None and not force and current and current.split()[1] == target:
         return current
     _flash(device, parts, progress)
     return _wait_boot(device, target)
-
-
-def _skip_if_current(device: str, target: str) -> str | None:
-    current = running_identity(device)
-    return current if current and current.split()[1] == target else None
 
 
 def shipped_firmware() -> bytes:
@@ -120,18 +115,20 @@ def _resolve_port(serial: str | None) -> str:
     return found
 
 
-class _Probe(Dongle):
+class Probe(Dongle):
+    """Opens a board of any firmware series to read it: it sets no mode and sends no reset on close."""
+
     _series = None
-    _sets_mode = False
+    _drives_host = False
 
 
 def running_identity(port: str) -> str | None:
     """What the board on ``port`` answers to ``version``, of any series, or None when it runs no airhand firmware.
 
-    Sends only ``version``, so a session's mode is left alone; raises DongleLost when the port cannot be opened.
+    Raises DongleLost when the port cannot be opened, as when another program holds it.
     """
     try:
-        with _Probe(port=port) as dongle:
+        with Probe(port=port) as dongle:
             return dongle.identity
     except WrongFirmware:
         return None
@@ -189,7 +186,7 @@ def _wait_boot(port: str, target: str) -> str:
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            with Dongle(port=port) as dongle:
+            with Probe(port=port) as dongle:
                 identity = dongle.identity
             if identity.split()[1] != target:
                 raise AirhandError(f"Expected firmware {target}, but dongle booted {identity}")

@@ -2,7 +2,7 @@ import argparse
 import sys
 
 from airhand._dongle import AirhandError, Board, Dongle, DongleLost, Host, boards, no_board
-from airhand._update import running_identity, shipped_version, update
+from airhand._update import Probe, running_identity, shipped_version, update
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,13 +56,12 @@ def _subparser(subparsers, name: str, help_text: str, **kwargs) -> argparse.Argu
 
 def _show(sent: int, total: int) -> None:
     pct = sent * 100 // total if total else 100
-    print(f"\rFlashing {pct}%", end="", flush=True)
+    print(f"\rFlashing {pct}%", end="\n" if sent >= total else "", flush=True)
 
 
 def _run_setup(args: argparse.Namespace) -> int:
-    identity = update(args.serial, port=args.port, firmware=args.firmware, force=args.force, progress=_show)
-    print(f"\r{identity}")
-    with Dongle(args.serial, port=args.port) as dongle:
+    print(update(args.serial, port=args.port, firmware=args.firmware, force=args.force, progress=_show))
+    with Probe(args.serial, port=args.port) as dongle:
         if not dongle.hosts():
             print('Next: open Bluetooth settings on the phone and pick "airhand".')
     return 0
