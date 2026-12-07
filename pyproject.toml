@@ -22,10 +22,7 @@ classifiers = [
   "Topic :: Software Development :: Testing",
   "Topic :: System :: Hardware",
 ]
-dependencies = ["pyserial>=3.5"]
-
-[project.optional-dependencies]
-update = ["esptool>=5.0"]
+dependencies = ["pyserial>=3.5", "esptool>=5.0"]
 
 [project.scripts]
 airhand = "airhand._cli:main"

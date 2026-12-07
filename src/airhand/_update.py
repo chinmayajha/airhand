@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import io
 import struct
 import subprocess
@@ -21,8 +20,8 @@ from airhand._dongle import (
     Dongle,
     DongleLost,
     WrongFirmware,
+    only_board,
     port_of,
-    ports,
 )
 
 # ESP-IDF embeds esp_app_desc_t at offset 32 of every application .bin, starting with 0xABCD5432.
@@ -54,7 +53,6 @@ def update(
         raise ValueError("give serial or port, not both")
     parts = _load_bundle(Path(firmware).read_bytes() if firmware is not None else shipped_firmware())
     target = image_version(parts["airhand.bin"])
-    _require_esptool()
     device = port or _resolve_port(serial)
     current = _skip_if_current(device, target) if (firmware is None and not force) else None
     if current is not None:
@@ -63,13 +61,8 @@ def update(
     return _wait_boot(device, target)
 
 
-def _require_esptool() -> None:
-    if importlib.util.find_spec("esptool") is None:
-        raise AirhandError("Installing firmware needs the update extra: pip install 'airhand[update]'")
-
-
 def _skip_if_current(device: str, target: str) -> str | None:
-    current = _running_identity(device)
+    current = running_identity(device)
     return current if current and current.split()[1] == target else None
 
 
@@ -81,6 +74,14 @@ def shipped_firmware() -> bytes:
     if not shipped.is_file():
         raise AirhandError("This airhand build ships no firmware; pass a firmware bundle or .bin with firmware=")
     return shipped.read_bytes()
+
+
+def shipped_version() -> str | None:
+    """The version of the firmware shipped inside this package, or None when it ships none."""
+    try:
+        return image_version(_load_bundle(shipped_firmware())["airhand.bin"])
+    except AirhandError:
+        return None
 
 
 def image_version(app_bin: bytes) -> str:
@@ -111,29 +112,28 @@ def _load_bundle(raw: bytes) -> dict[str, bytes]:
 
 
 def _resolve_port(serial: str | None) -> str:
-    if serial is not None:
-        found = port_of(serial)
-        if found is None:
-            raise DongleLost(f"No dongle with serial '{serial}' is plugged in")
-        return found
-    found_ports = ports()
-    if not found_ports:
-        raise DongleLost("No airhand dongle is plugged in (pass --port or --serial for an unlabelled ESP32)")
-    if len(found_ports) > 1:
-        names = ", ".join(sorted(p.device for p in found_ports))
-        raise ValueError(f"Several airhand dongles are plugged in ({names}); pass --port or --serial")
-    return found_ports[0].device
+    if serial is None:
+        return only_board().port
+    found = port_of(serial)
+    if found is None:
+        raise DongleLost(f"No ESP32 board with USB serial '{serial}' is plugged in")
+    return found
 
 
-class _AnySeries(Dongle):
+class _Probe(Dongle):
     _series = None
+    _sets_mode = False
 
 
-def _running_identity(port: str) -> str | None:
+def running_identity(port: str) -> str | None:
+    """What the board on ``port`` answers to ``version``, of any series, or None when it runs no airhand firmware.
+
+    Sends only ``version``, so a session's mode is left alone; raises DongleLost when the port cannot be opened.
+    """
     try:
-        with _AnySeries(port=port) as dongle:
+        with _Probe(port=port) as dongle:
             return dongle.identity
-    except (DongleLost, WrongFirmware, AirhandError):
+    except WrongFirmware:
         return None
 
 

@@ -1,32 +1,6 @@
-import struct
-import sys
-import zipfile
-
 import pytest
 
 from airhand import AirhandError, _update, update
-from airhand._update import ESP_APP_DESC_MAGIC, ESP_APP_DESC_OFFSET
-
-
-def _esp_app_bin(version: str, project: str = "airhand") -> bytes:
-    header = bytearray(ESP_APP_DESC_OFFSET + 96)
-    struct.pack_into("<I", header, ESP_APP_DESC_OFFSET, ESP_APP_DESC_MAGIC)
-    header[ESP_APP_DESC_OFFSET + 16 : ESP_APP_DESC_OFFSET + 16 + len(version)] = version.encode()
-    header[ESP_APP_DESC_OFFSET + 48 : ESP_APP_DESC_OFFSET + 48 + len(project)] = project.encode()
-    return bytes(header)
-
-
-@pytest.fixture
-def bundle(tmp_path):
-    def build(version: str):
-        path = tmp_path / f"airhand-{version}.zip"
-        with zipfile.ZipFile(path, "w") as zf:
-            zf.writestr("bootloader.bin", b"\xe9boot")
-            zf.writestr("partition-table.bin", b"\xaa\x50part")
-            zf.writestr("airhand.bin", _esp_app_bin(version))
-        return path
-
-    return build
 
 
 def test_a_dongle_that_runs_the_shipped_firmware_is_left_alone(plugged, bundle, monkeypatch):
@@ -35,15 +9,8 @@ def test_a_dongle_that_runs_the_shipped_firmware_is_left_alone(plugged, bundle, 
     assert update(fake.serial_number) == "airhand 0.2.0 id=FAKE0001"
 
 
-def test_an_install_without_the_update_extra_names_it_before_touching_the_dongle(plugged, bundle, monkeypatch):
-    monkeypatch.setitem(sys.modules, "esptool", None)
-    fake = plugged(firmware="airhand 0.2.0")
-    with pytest.raises(AirhandError, match=r"airhand\[update\]"):
-        update(fake.serial_number, firmware=bundle("0.2.1"))
-
-
 def test_a_file_that_is_not_an_esp_image_is_refused(tmp_path):
-    path = tmp_path / "zephyr.hex"
+    path = tmp_path / "firmware.hex"
     path.write_text(":00000001FF\n")
     with pytest.raises(AirhandError, match="not an airhand ESP32 image"):
         update("FAKE0001", firmware=path)
@@ -71,11 +38,11 @@ def test_update_invokes_esptool_without_touching_nvs(plugged, bundle, monkeypatc
 
 
 def test_update_resolves_single_or_fails_on_missing_or_multiple(plugged, bundle):
-    with pytest.raises(AirhandError, match="No airhand dongle"):
+    with pytest.raises(AirhandError, match="No ESP32 board"):
         update(firmware=bundle("0.2.1"))
     plugged(serial_number="A")
     plugged(serial_number="B")
-    with pytest.raises(ValueError, match="Several airhand dongles"):
+    with pytest.raises(ValueError, match="Several ESP32 boards"):
         update(firmware=bundle("0.2.1"))
-    with pytest.raises(AirhandError, match="No dongle with serial"):
+    with pytest.raises(AirhandError, match="No ESP32 board with USB serial"):
         update("NOSUCH", firmware=bundle("0.2.1"))
