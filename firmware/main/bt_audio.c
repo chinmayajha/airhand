@@ -624,6 +624,32 @@ void bt_audio_push_tx(const uint8_t *pcm, uint16_t len, uint32_t sample_rate)
 	}
 }
 
+void bt_audio_forget(const uint8_t bda[6])
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool started = audio_started;
+	bool has_a2dp = a2dp_state != A2DP_IDLE && memcmp(a2dp_peer, bda, 6) == 0;
+	bool has_hfp = hfp_state != HFP_IDLE && memcmp(hfp_peer, bda, 6) == 0;
+	esp_bd_addr_t peer;
+
+	memcpy(peer, bda, 6);
+	if (memcmp(follow_bda, bda, 6) == 0) {
+		follow_tries = 0;
+	}
+	xSemaphoreGive(audio_lock);
+
+	if (!started) {
+		return;
+	}
+	if (has_a2dp) {
+		esp_a2d_sink_disconnect(peer);
+	}
+	if (has_hfp) {
+		esp_hf_client_disconnect(peer);
+	}
+	esp_bt_gap_remove_bond_device(peer);
+}
+
 int bt_audio_unpair(void)
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);

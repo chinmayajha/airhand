@@ -88,6 +88,12 @@ static int use(int index)
 	return 0;
 }
 
+static int forget(int index)
+{
+	(void)index;
+	return 0;
+}
+
 static int pair(void)
 {
 	chosen = -1;
@@ -149,6 +155,7 @@ static const struct proto_ops ops = {
 	.hosts = hosts,
 	.use = use,
 	.pair = pair,
+	.forget = forget,
 	.audio_status = audio_status,
 	.audio_rx = audio_rx,
 	.audio_sco = audio_sco,

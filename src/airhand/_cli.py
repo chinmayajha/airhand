@@ -4,6 +4,8 @@ import sys
 from airhand._dongle import AirhandError, Board, Dongle, DongleLost, Host, boards, no_board
 from airhand._update import Probe, running_identity, shipped_version, update
 
+_NAMES_HINT = 'select "airhand HID", then "airhand audio". Both names end with the last six characters of the board id.'
+
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
@@ -12,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
             return _run_list()
         if args.command in {"setup", "update"}:
             return _run_setup(args)
-        if args.command in {"hosts", "use", "pair"}:
+        if args.command in {"hosts", "use", "pair", "forget"}:
             return _run_hosts(args)
         return _run_audio(args)
     except (AirhandError, ValueError) as exc:
@@ -34,6 +36,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     choose = _subparser(commands, "use", "let only one paired host connect, or 'any' to let them all")
     choose.add_argument("host", help="the host's name or address, or 'any'")
+
+    forget = _subparser(commands, "forget", "forget one paired host; the others stay paired")
+    forget.add_argument("host", help="the host's name or address")
 
     _subparser(commands, "pair", "pair one more host: the paired ones stay out until it has paired")
 
@@ -65,7 +70,7 @@ def _run_setup(args: argparse.Namespace) -> int:
     print(update(args.serial, port=args.port, firmware=args.firmware, force=args.force, progress=_show))
     with Probe(args.serial, port=args.port) as dongle:
         if not dongle.hosts():
-            print('Next: in the phone\'s Bluetooth settings select "airhand HID", then "airhand audio".')
+            print(f"Next: in the phone's Bluetooth settings {_NAMES_HINT}")
     return 0
 
 
@@ -106,8 +111,11 @@ def _run_hosts(args: argparse.Namespace) -> int:
             chosen = dongle.use(None if args.host == "any" else args.host)
             print(f"Connected to {chosen.name or chosen.address}" if chosen else "Any paired host may connect")
             return 0
+        if args.command == "forget":
+            print(f"Forgot {_format_host(dongle.forget(args.host))}")
+            return 0
         if args.command == "pair":
-            print('In the new host\'s Bluetooth settings select "airhand HID", then "airhand audio".')
+            print(f"In the new host's Bluetooth settings {_NAMES_HINT}")
             print(f"Paired {_format_host(dongle.pair())}")
             return 0
         for host in dongle.hosts():

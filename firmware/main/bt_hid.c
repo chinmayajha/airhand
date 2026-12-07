@@ -19,7 +19,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 
-#define DEVICE_NAME "airhand HID"
+static char device_name[sizeof("airhand HID 000000")];
 #define SEND_TRIES  10
 #define SEND_RETRY_MS 5
 #define NVS_NS      "airhand"
@@ -88,7 +88,7 @@ static esp_hid_device_config_t hid_cfg = {
 	.vendor_id         = 0x2FE3,
 	.product_id        = 0x0005,
 	.version           = 0x0200,
-	.device_name       = DEVICE_NAME,
+	.device_name       = device_name,
 	.manufacturer_name = "airhand",
 	.serial_number     = "ESP32",
 	.report_maps       = report_maps,
@@ -412,6 +412,7 @@ int bt_hid_init(const char *chip_id)
 {
 	bt_hid_prepare();
 	hid_cfg.serial_number = chip_id;
+	snprintf(device_name, sizeof(device_name), "airhand HID %s", chip_id + 6);
 
 	esp_err_t err = esp_ble_gap_register_callback(ble_gap_cb);
 
@@ -419,7 +420,7 @@ int bt_hid_init(const char *chip_id)
 		err = esp_ble_gatts_register_callback(ble_gatts_cb);
 	}
 	if (err == ESP_OK) {
-		esp_ble_gap_set_device_name(DEVICE_NAME);
+		esp_ble_gap_set_device_name(device_name);
 		esp_ble_auth_req_t auth = ESP_LE_AUTH_REQ_SC_BOND;
 		esp_ble_io_cap_t iocap = ESP_IO_CAP_NONE;
 		uint8_t key_size = 16;
@@ -588,6 +589,54 @@ void bt_hid_hosts(struct proto_hosts *out)
 		xSemaphoreGive(state_lock);
 	}
 	free(list);
+}
+
+int bt_hid_forget(int index)
+{
+	int count = esp_ble_get_bond_device_num();
+
+	if (index < 0 || index >= count) {
+		return -ENOENT;
+	}
+	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+
+	if (!list) {
+		return -ENOMEM;
+	}
+	int err = -ENOENT;
+
+	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK && index < count) {
+		uint8_t bda[6];
+		uint8_t identity[6];
+
+		memcpy(bda, list[index].bd_addr, 6);
+		memcpy(identity, identity_addr(&list[index]), 6);
+		xSemaphoreTake(state_lock, portMAX_DELAY);
+		bool drop = peer_connected && bda_eq(peer_bda, bda);
+		bool was_chosen = has_chosen && bda_eq(chosen_bda, bda);
+
+		if (was_chosen) {
+			has_chosen = false;
+		}
+		for (int i = 0; i < PROTO_HOSTS_MAX; i++) {
+			if (bda_eq(saved_names[i].bda, bda) || bda_eq(saved_names[i].bda, identity)) {
+				memset(&saved_names[i], 0, sizeof(saved_names[i]));
+			}
+		}
+		save_names();
+		xSemaphoreGive(state_lock);
+		if (was_chosen) {
+			bt_audio_set_chosen(false, NULL);
+		}
+		bt_audio_forget(identity);
+		if (drop) {
+			esp_ble_gap_disconnect(bda);
+		}
+		esp_ble_remove_bond_device(bda);
+		err = 0;
+	}
+	free(list);
+	return err;
 }
 
 int bt_hid_pair(void)

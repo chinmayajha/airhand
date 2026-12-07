@@ -744,6 +744,19 @@ static bool same_addr(const char *a, const char *b)
 	return *a == *b;
 }
 
+static const char *cmd_forget(const struct proto_ops *ops, char *args)
+{
+	struct proto_hosts h;
+
+	ops->hosts(&h);
+	for (int i = 0; i < h.count; i++) {
+		if (same_addr(h.list[i].addr, args)) {
+			return done(ops->forget(i));
+		}
+	}
+	return "err unknown host";
+}
+
 static const char *cmd_use(const struct proto_ops *ops, char *args)
 {
 	struct proto_hosts h;
@@ -858,6 +871,9 @@ static const char *dispatch(const struct proto_ops *ops, const char *verb, char 
 	}
 	if (strcmp(verb, "use") == 0) {
 		return cmd_use(ops, args);
+	}
+	if (strcmp(verb, "forget") == 0) {
+		return cmd_forget(ops, args);
 	}
 	if (strcmp(verb, "audio") == 0) {
 		return cmd_audio(ops, args);
