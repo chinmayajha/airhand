@@ -120,7 +120,7 @@ static bool peer_allowed(const uint8_t remote_bda[6])
 	if (is_classic_bonded(wanted)) {
 		return false;
 	}
-	/* Chosen host uses a separate BLE random identity (e.g. iOS): still block any other bonded BLE host. */
+	/* The chosen host has no Classic bond yet: still keep out every other host paired over LE. */
 	return !bt_hid_is_bonded(remote_bda);
 }
 
@@ -159,8 +159,6 @@ static void audio_uart_tx_task(void *arg)
 		vRingbufferReturnItem(rx_rb, pkt);
 	}
 }
-
-/* ---- A2DP Sink ---- */
 
 static void parse_sbc_cfg(const esp_a2d_cie_sbc_t *sbc)
 {
@@ -274,8 +272,6 @@ static void a2dp_data_cb(const uint8_t *data, uint32_t len)
 	}
 	enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate, false), data, len);
 }
-
-/* ---- HFP Hands-Free (Voice over HCI) ---- */
 
 static void hf_incoming_cb(const uint8_t *buf, uint32_t len)
 {

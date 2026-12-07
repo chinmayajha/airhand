@@ -263,7 +263,7 @@ static void request_fast_interval(const uint8_t bda[6])
 	esp_ble_conn_update_params_t params = {0};
 
 	memcpy(params.bda, bda, 6);
-	params.min_int = 0x000C; /* 15 ms — accepted by iOS and Android */
+	params.min_int = 0x000C; /* 15 ms: accepted by iOS and Android */
 	params.max_int = 0x000C;
 	params.latency = 0;
 	params.timeout = 400;    /* 4000 ms */

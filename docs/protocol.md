@@ -52,8 +52,8 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 ## Binary audio frames
 
 ```
-Byte 0:         0xFF (sync 0 — invalid in UTF-8)
-Byte 1:         0xFE (sync 1 — invalid in UTF-8)
+Byte 0:         0xFF (sync 0, invalid in UTF-8)
+Byte 1:         0xFE (sync 1, invalid in UTF-8)
 Byte 2:         chan (1 = A2DP RX, 2 = HFP RX, 3 = HFP TX)
 Byte 3:         meta (bits 0..3 = rate code, bit 4 = stereo flag)
 Bytes 4..5:     uint16 little-endian payload length (0..1024)

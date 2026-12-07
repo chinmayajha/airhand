@@ -1,4 +1,4 @@
-"""Install airhand ESP32 firmware over USB using esptool — hands-free, preserving NVS pairing bonds."""
+"""Install airhand ESP32 firmware over USB with esptool, with no button presses and with pairing bonds kept."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Callable
+from importlib import resources
 from pathlib import Path
 
 from airhand._dongle import (
@@ -32,6 +33,8 @@ BOOTLOADER_ADDR = "0x1000"
 PARTITIONS_ADDR = "0x8000"
 APP_ADDR = "0x10000"
 BOOT_WAIT_S = 10.0
+# A full image flashes and boots in about 15 s.
+FLASH_TIMEOUT_S = 180.0
 
 Progress = Callable[[int, int], None]
 
@@ -63,8 +66,6 @@ def update(
 
 def shipped_firmware() -> bytes:
     """The ESP32 firmware bundle (``firmware.zip``) shipped inside this package."""
-    from importlib import resources
-
     shipped = resources.files("airhand").joinpath("firmware.zip")
     if not shipped.is_file():
         raise AirhandError("This airhand build ships no firmware; pass a firmware bundle or .bin with firmware=")
@@ -172,7 +173,10 @@ def _flash(port: str, parts: dict[str, bytes], progress: Progress | None) -> Non
                 total += len(parts[name])
         if progress:
             progress(0, total)
-        proc = subprocess.run(args, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True, timeout=FLASH_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            raise DongleLost(f"Flashing {port} did not finish within {FLASH_TIMEOUT_S:g} s") from exc
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout).strip().splitlines()
             msg = detail[-1] if detail else f"esptool exited with {proc.returncode}"
@@ -191,10 +195,7 @@ def _wait_boot(port: str, target: str) -> str:
             if identity.split()[1] != target:
                 raise AirhandError(f"Expected firmware {target}, but dongle booted {identity}")
             return identity
-        except (DongleLost, WrongFirmware) as exc:
-            last_err = exc
-            time.sleep(POLL_S)
-        except OSError as exc:
+        except (DongleLost, WrongFirmware, OSError) as exc:
             last_err = exc
             time.sleep(POLL_S)
     raise DongleLost(f"The dongle on {port} did not answer after flashing ({last_err})")

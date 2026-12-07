@@ -1,6 +1,6 @@
 # airhand
 
-Drive any phone, tablet, computer or TV over Bluetooth — **touch, pointer, keyboard, media keys, and bidirectional audio** — from Python, through a single ESP32 board over USB. Nothing is installed on the target device.
+Drive any phone, tablet, computer or TV over Bluetooth (**touch, pointer, keyboard, media keys and two-way audio**) from Python, through a single ESP32 board over USB. Nothing is installed on the target device.
 
 ```
 your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────────────▶ touch / pointer / keyboard / media
