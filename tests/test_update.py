@@ -1,6 +1,6 @@
 import pytest
 
-from airhand import AirhandError, _update, update
+from airhand import AirhandError, Dongle, DongleLost, _update, update
 
 
 def test_a_dongle_that_runs_the_shipped_firmware_is_left_alone(plugged, bundle, monkeypatch):
@@ -26,6 +26,9 @@ def test_update_invokes_esptool_without_touching_nvs(plugged, bundle, monkeypatc
         return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(_update.subprocess, "run", fake_run)
+    with Dongle(port=fake.port), pytest.raises(DongleLost, match="another program holds it"):
+        update(port=fake.port, force=True, firmware=bundle("0.2.1"))
+    assert calls == []
     progress: list[tuple[int, int]] = []
     identity = update(port=fake.port, firmware=bundle("0.2.1"), progress=lambda s, t: progress.append((s, t)))
     assert identity == "airhand 0.2.1 id=FAKE0001"
@@ -46,3 +49,6 @@ def test_update_resolves_single_or_fails_on_missing_or_multiple(plugged, bundle)
         update(firmware=bundle("0.2.1"))
     with pytest.raises(AirhandError, match="No ESP32 board with USB serial"):
         update("NOSUCH", firmware=bundle("0.2.1"))
+    plugged(serial_number="A")
+    with pytest.raises(ValueError, match="Several ESP32 boards have the USB serial A"):
+        update("A", firmware=bundle("0.2.1"))

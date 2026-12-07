@@ -52,7 +52,7 @@ def test_cli_lists_each_board_with_the_firmware_it_runs(plugged, bundle, monkeyp
     held = plugged(serial_number="D")
     with Dongle(port=held.port):
         assert main(["list"]) == 0
-    assert old.mode == "touch"
+    assert (old.mode, old.commands) == ("touch", [])
     out = capsys.readouterr().out
     rows = {
         fake.serial_number: next(row for row in out.splitlines() if row.startswith(fake.port))
@@ -65,12 +65,13 @@ def test_cli_lists_each_board_with_the_firmware_it_runs(plugged, bundle, monkeyp
 
 
 def test_cli_setup_flashes_then_says_how_to_pair(plugged, monkeypatch, capsys):
-    fake = plugged(hosts=[])
+    fake = plugged(hosts=[], mode="touch")
     monkeypatch.setattr("airhand._cli.update", lambda *_a, **_kw: "airhand 0.2.0 id=FAKE0001")
     assert main(["setup"]) == 0
     out = capsys.readouterr().out
-    assert "airhand 0.2.0 id=FAKE0001" in out
+    assert out.startswith("airhand 0.2.0 id=FAKE0001\n")
     assert 'pick "airhand"' in out
+    assert (fake.mode, fake.commands) == ("touch", [("hosts",)])
     fake.unplug()
     plugged(hosts=[("AA:BB:CC:DD:EE:01", "iPhone")])
     assert main(["update"]) == 0

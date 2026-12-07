@@ -192,7 +192,7 @@ class Dongle:
     """
 
     _series: str | None = FIRMWARE_SERIES
-    _sets_mode = True
+    _drives_host = True
 
     def __init__(self, serial: str | None = None, *, port: str | None = None, touch: bool = False) -> None:
         if serial is not None and port is not None:
@@ -377,10 +377,11 @@ class Dongle:
         with self._lock:
             if self._link is None:
                 return
-            try:
-                self._exchange(("reset",), REPLY_WAIT_S)
-            except OSError as exc:
-                log.debug("reset on close failed: %s", exc)
+            if self._drives_host:
+                try:
+                    self._exchange(("reset",), REPLY_WAIT_S)
+                except OSError as exc:
+                    log.debug("reset on close failed: %s", exc)
             self._drop_link()
 
     def _prepare_hfp_tx(self, open_sco: bool) -> tuple[int, bool]:
@@ -454,10 +455,6 @@ class Dongle:
 
     def _host_request(self, *words: str) -> str:
         status, data = self._request(words, REPLY_WAIT_S)
-        if status == "err" and data == "unknown verb":
-            raise Unsupported(
-                f"The dongle's firmware cannot choose a host: run 'airhand update' ({self.identity})", data
-            )
         if status != "ok":
             raise _refusal(words[0], data)
         return data
@@ -530,7 +527,7 @@ class Dongle:
     def _verify_and_configure(self, reply: tuple[str, str] | None, port: str) -> str:
         try:
             identity = _checked_identity(reply, port, self._series)
-            if self._sets_mode:
+            if self._drives_host:
                 self._set_mode(identity, port)
         except WrongFirmware:
             self._drop_link()
@@ -768,7 +765,11 @@ def port_of(serial_number: str | None) -> str | None:
     """The port of the ESP32 board with this USB serial number, or None when it is not plugged in."""
     if serial_number is None:
         return None
-    return next((board.port for board in boards(serial_number)), None)
+    found = boards(serial_number)
+    if len(found) > 1:
+        ports = ", ".join(board.port for board in found)
+        raise ValueError(f"Several ESP32 boards have the USB serial {serial_number} ({ports}): give the port of one")
+    return found[0].port if found else None
 
 
 def serial_numbers() -> list[str]:
