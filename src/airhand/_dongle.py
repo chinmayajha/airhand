@@ -163,22 +163,14 @@ def _host_entry(data: str) -> tuple[str, str]:
 
 
 def _open_serial(port: str, *, baudrate: int = BAUDRATE, timeout: float = POLL_S) -> Serial:
-    """Opens a serial port without toggling DTR/RTS so an ESP32 board does not auto-reset."""
-    link = Serial()
-    link.port = port
-    link.baudrate = baudrate
-    link.timeout = timeout
-    link.dtr = False
-    link.rts = False
+    """Opens a serial port without changing DTR/RTS (clearing DTR before RTS resets ESP32-DevKitC)."""
     try:
-        link.open()
+        return Serial(port, baudrate=baudrate, timeout=timeout)
     except OSError as exc:
         # macOS ptys reject IOSSIOSPEED (ENOTTY) above 230400; fall back to standard B115200 for ptys.
         if exc.errno != errno.ENOTTY or baudrate == 115200:
             raise
-        link.baudrate = 115200
-        link.open()
-    return link
+        return Serial(port, baudrate=115200, timeout=timeout)
 
 
 class Dongle:

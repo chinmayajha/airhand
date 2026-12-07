@@ -1,6 +1,6 @@
 # Serial protocol
 
-The ESP32 dongle exposes one USB serial port at **921600 baud (8N1)**. Open the port with `DTR=False, RTS=False` so the board's auto-reset circuit does not reboot the ESP32 on connect.
+The ESP32 dongle exposes one USB serial port at **921600 baud (8N1)**. Leave `DTR` and `RTS` at their default open state (clearing `DTR` before `RTS` pulls `EN` low on ESP32-DevKitC and resets the board).
 
 The link multiplexes two streams cleanly on the same UART:
 1. **UTF-8 control lines** (`<id> <verb> [args]\n` / `<id> ok [data]\n` / `<id> err <reason>\n` / `evt ...\n`).
