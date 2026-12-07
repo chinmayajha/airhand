@@ -468,32 +468,9 @@ bool bt_hid_is_bonded(const uint8_t bda[6])
 	xSemaphoreTake(state_lock, portMAX_DELAY);
 	bool started = bt_started;
 	xSemaphoreGive(state_lock);
+	uint8_t identity[6];
 
-	if (!started) {
-		return false;
-	}
-	int count = esp_ble_get_bond_device_num();
-
-	if (count <= 0) {
-		return false;
-	}
-	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
-
-	if (!list) {
-		return false;
-	}
-	bool found = false;
-
-	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
-		for (int i = 0; i < count; i++) {
-			if (bda_eq(list[i].bd_addr, bda)) {
-				found = true;
-				break;
-			}
-		}
-	}
-	free(list);
-	return found;
+	return started && peer_identity(bda, identity);
 }
 
 int bt_hid_unpair(void)
@@ -647,6 +624,8 @@ int bt_hid_use(int index)
 			esp_ble_gap_disconnect(active);
 		} else if (need_adv) {
 			start_adv();
+		} else {
+			bt_audio_follow(target_identity);
 		}
 		err = 0;
 	}
