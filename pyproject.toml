@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airhand"
-version = "0.2.0"
+version = "0.2.1"
 description = "Drive any phone or device from Python over Bluetooth HID + audio (A2DP/HFP) via an ESP32."
 readme = "README.md"
 license = "Apache-2.0"

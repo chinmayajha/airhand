@@ -63,7 +63,7 @@ def _run_setup(args: argparse.Namespace) -> int:
     print(update(args.serial, port=args.port, firmware=args.firmware, force=args.force, progress=_show))
     with Probe(args.serial, port=args.port) as dongle:
         if not dongle.hosts():
-            print('Next: in the phone\'s Bluetooth settings select "airhand"; if it is listed twice, select both.')
+            print('Next: in the phone\'s Bluetooth settings select "airhand HID", then "airhand audio".')
     return 0
 
 

@@ -70,7 +70,7 @@ def test_cli_setup_flashes_then_says_how_to_pair(plugged, monkeypatch, capsys):
     assert main(["setup"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("airhand 0.2.0 id=FAKE0001\n")
-    assert 'select "airhand"' in out
+    assert 'select "airhand HID", then "airhand audio"' in out
     assert (fake.mode, fake.commands) == ("touch", [("hosts",)])
     fake.unplug()
     plugged(hosts=[("AA:BB:CC:DD:EE:01", "iPhone")])
