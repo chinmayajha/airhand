@@ -1,10 +1,11 @@
 /*
- * The serial protocol, free of Zephyr so the host tests can build it.
+ * The serial protocol, free of ESP-IDF so the host tests can build it.
  * A request is "<id> <verb> [args]" and gets exactly one reply, "<id> ok [data]" or "<id> err <reason>".
  */
 #ifndef AIRHAND_PROTO_H
 #define AIRHAND_PROTO_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,6 +16,13 @@
 #endif
 
 enum proto_report { REP_KEYS, REP_MOUSE, REP_CONSUMER, REP_POINTER, REP_TOUCH };
+
+enum proto_audio_src {
+	AUDIO_SRC_OFF = 0,
+	AUDIO_SRC_AUTO,
+	AUDIO_SRC_A2DP,
+	AUDIO_SRC_HFP,
+};
 
 #define KEYS_LEN 8
 #define MOUSE_LEN 5
@@ -48,15 +56,16 @@ struct proto_ops {
 	void (*sleep_ms)(uint32_t ms);
 	int (*unpair)(void);
 	void (*status)(char *out, size_t len);
-	/* Marks the running image good, so MCUboot keeps it; called on every version request. */
-	void (*confirm)(void);
-	/* Reboots into the bootloader's update mode once the reply is out; 0, or a negative errno. */
-	int (*update)(void);
 	const char *chip_id;
 	int hid_init_err;
 	void (*hosts)(struct proto_hosts *out);
 	/* Lets only list[index] of hosts() connect and drops any other; -1 lets every paired host connect again. */
 	int (*use)(int index);
+	/* Optional Bluetooth audio callbacks (A2DP sink + HFP hands-free). */
+	void (*audio_status)(char *out, size_t len);
+	int (*audio_rx)(enum proto_audio_src src, bool stereo);
+	int (*audio_sco)(bool on);
+	int (*audio_tx_clear)(void);
 };
 
 /* Runs one line; returns the reply line without its newline. Empty lines get no reply (an empty string). */
