@@ -12,6 +12,7 @@
 #include "esp_avrc_api.h"
 #include "esp_gap_bt_api.h"
 #include "esp_hf_client_api.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
@@ -49,6 +50,16 @@ static uint8_t hfp_peer[6];
 
 static bool audio_has_chosen;
 static uint8_t audio_chosen_bda[6];
+
+/* A phone that still holds the link the board dropped at reset ignores the first page, so a failed attempt is tried
+ * again until the phone has let the old link go. */
+#define FOLLOW_TRIES    4
+#define FOLLOW_RETRY_US (3 * 1000 * 1000)
+static esp_timer_handle_t follow_timer;
+static int follow_tries;
+static uint8_t follow_bda[6];
+static bool follow_a2dp;
+static bool follow_hfp;
 
 static volatile enum proto_audio_src rx_src = AUDIO_SRC_OFF;
 static uint32_t rx_drops;
@@ -177,6 +188,61 @@ static void parse_sbc_cfg(const esp_a2d_cie_sbc_t *sbc)
 	a2dp_ch = (sbc->ch_mode == ESP_A2D_SBC_CIE_CH_MODE_MONO) ? 1 : 2;
 }
 
+static void follow_connect(bool a2dp, bool hfp)
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool go = follow_tries > 0;
+	esp_bd_addr_t peer;
+
+	if (go) {
+		follow_tries--;
+		memcpy(peer, follow_bda, 6);
+		a2dp = a2dp && a2dp_state == A2DP_IDLE;
+		hfp = hfp && hfp_state == HFP_IDLE;
+	}
+	xSemaphoreGive(audio_lock);
+
+	if (!go || !peer_allowed(peer)) {
+		return;
+	}
+	if (a2dp) {
+		esp_a2d_sink_connect(peer);
+	}
+	if (hfp) {
+		esp_hf_client_connect(peer);
+	}
+}
+
+static void follow_retry(void *arg)
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool a2dp = follow_a2dp;
+	bool hfp = follow_hfp;
+	follow_a2dp = follow_hfp = false;
+	xSemaphoreGive(audio_lock);
+	follow_connect(a2dp, hfp);
+}
+
+/* An attempt the board started failed, not a link that dropped. */
+static void follow_failed(const uint8_t bda[6], bool a2dp)
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool retry = follow_tries > 0 && memcmp(bda, follow_bda, 6) == 0;
+
+	if (retry) {
+		if (a2dp) {
+			follow_a2dp = true;
+		} else {
+			follow_hfp = true;
+		}
+	}
+	xSemaphoreGive(audio_lock);
+
+	if (retry && !esp_timer_is_active(follow_timer)) {
+		esp_timer_start_once(follow_timer, FOLLOW_RETRY_US);
+	}
+}
+
 static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 {
 	switch (event) {
@@ -202,6 +268,8 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 			xSemaphoreGive(audio_lock);
 			if (dropped_active) {
 				uart_say("evt a2dp=idle");
+			} else {
+				follow_failed(param->conn_stat.remote_bda, true);
 			}
 		}
 		break;
@@ -335,6 +403,8 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 			xSemaphoreGive(audio_lock);
 			if (dropped_active) {
 				uart_say("evt hfp=idle");
+			} else {
+				follow_failed(param->conn_stat.remote_bda, false);
 			}
 		}
 		break;
@@ -395,6 +465,11 @@ int bt_audio_init(void)
 		return -ENOMEM;
 	}
 	xTaskCreatePinnedToCore(audio_uart_tx_task, "audio_tx", AUDIO_TX_STACK, NULL, AUDIO_TX_PRIO, NULL, 1);
+	const esp_timer_create_args_t follow_args = {.callback = follow_retry, .name = "audio_follow"};
+
+	if (esp_timer_create(&follow_args, &follow_timer) != ESP_OK) {
+		return -ENOMEM;
+	}
 
 	esp_avrc_ct_init();
 	esp_avrc_ct_register_callback(avrc_ct_cb);
@@ -453,22 +528,16 @@ void bt_audio_follow(const uint8_t bda[6])
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
 	bool started = audio_started;
-	bool need_a2dp = a2dp_state == A2DP_IDLE;
-	bool need_hfp = hfp_state == HFP_IDLE;
 	xSemaphoreGive(audio_lock);
 
 	if (!started || !is_classic_bonded(bda) || !peer_allowed(bda)) {
 		return;
 	}
-	esp_bd_addr_t peer;
-
-	memcpy(peer, bda, 6);
-	if (need_a2dp) {
-		esp_a2d_sink_connect(peer);
-	}
-	if (need_hfp) {
-		esp_hf_client_connect(peer);
-	}
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	memcpy(follow_bda, bda, 6);
+	follow_tries = FOLLOW_TRIES;
+	xSemaphoreGive(audio_lock);
+	follow_connect(true, true);
 }
 
 void bt_audio_status(char *out, size_t len)
@@ -566,6 +635,7 @@ int bt_audio_unpair(void)
 	memcpy(cur_a2dp, a2dp_peer, 6);
 	memcpy(cur_hfp, hfp_peer, 6);
 	audio_has_chosen = false;
+	follow_tries = 0;
 	xSemaphoreGive(audio_lock);
 
 	if (!started) {
