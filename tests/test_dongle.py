@@ -1,6 +1,7 @@
 import pytest
 
 from airhand import Dongle, DongleLost, HostUnavailable, Refused, Unsupported, WrongFirmware, _dongle, serial_numbers
+from airhand._dongle import boards
 
 
 def test_commands_reach_the_dongle_as_fractions(plugged):
@@ -35,10 +36,11 @@ def test_input_the_dongle_cannot_send_is_refused(plugged, send):
         send(Dongle(port=fake.port))
 
 
-def test_other_firmware_asks_for_a_flash(plugged):
-    fake = plugged(firmware="other-firmware 0.1.0")
-    with pytest.raises(WrongFirmware, match="Flash it"):
-        Dongle(port=fake.port)
+@pytest.mark.parametrize("behaviour", [{"firmware": "other-firmware 0.1.0"}, {"silent_after": -1}])
+def test_a_board_without_airhand_firmware_says_how_to_set_it_up(plugged, behaviour):
+    fake = plugged(**behaviour)
+    with pytest.raises(WrongFirmware, match=f"{fake.port}.*airhand setup"):
+        Dongle()
 
 
 @pytest.mark.parametrize(
@@ -101,13 +103,13 @@ def test_other_refusals_keep_their_reason(plugged):
 
 
 def test_the_only_plugged_in_dongle_is_found_without_a_serial(plugged):
-    with pytest.raises(DongleLost, match="No airhand dongle"):
+    with pytest.raises(DongleLost, match="No ESP32 board"):
         Dongle()
     fake = plugged(serial_number="ONLY")
     Dongle().tap(0.5, 0.5)
     assert fake.commands == [("tap", "0.5000", "0.5000")]
     plugged(serial_number="OTHER")
-    with pytest.raises(ValueError, match="OTHER, ONLY|ONLY, OTHER"):
+    with pytest.raises(ValueError, match="ONLY.*OTHER"):
         Dongle()
 
 
@@ -124,33 +126,35 @@ def test_old_series_firmware_is_refused(plugged):
         Dongle(port=fake.port)
 
 
-def test_foreign_usb_serial_ports_are_never_probed_and_serial_lookup_is_passive(plugged, monkeypatch):
-    fake = plugged(serial_number="A4CF12345678")
+def _port(device, vid=None, pid=None, serial_number=None, location=None):
+    return type(
+        "Port", (), {"device": device, "vid": vid, "pid": pid, "serial_number": serial_number, "location": location}
+    )
 
-    def cp2102_port():
-        return type(
-            "Port",
-            (),
-            {
-                "serial_number": "CP2102-SERIAL",
-                "device": fake.port,
-                "product": "CP2102N USB to UART Bridge Controller",
-                "vid": 0x10C4,
-                "pid": 0xEA60,
-            },
-        )
 
-    def other_usb_port():
-        return type(
-            "Port", (), {"serial_number": "OTHER", "device": "/dev/null", "product": "Printer", "vid": 0x9999, "pid": 1}
-        )
+def test_listing_boards_opens_no_port_and_keeps_only_esp32_bridges(monkeypatch):
+    comports = [
+        _port("/dev/cu.Bluetooth-Incoming-Port"),
+        _port("/dev/cu.printer", 0x9999, 1, "P1", "1-2"),
+        _port("/dev/cu.usbserial-1130", 0x10C4, 0xEA60, "CP1", "1-1.3"),
+        _port("/dev/cu.wchusbserial1440", 0x1A86, 0x7523, None, "1-4"),
+        _port("/dev/cu.usbserial-1440", 0x1A86, 0x7523, None, "1-4"),
+    ]
+    monkeypatch.setattr(_dongle.list_ports, "comports", lambda: comports)
+    monkeypatch.setattr(_dongle, "_open_serial", lambda *_a, **_kw: pytest.fail("listing must never open ports"))
+    assert [(b.port, b.serial, b.bridge) for b in boards()] == [
+        ("/dev/cu.usbserial-1130", "CP1", "CP210x"),
+        ("/dev/cu.usbserial-1440", None, "CH340"),
+    ]
+    assert serial_numbers() == ["CP1"]
+    assert _dongle.port_of("CP1") == "/dev/cu.usbserial-1130"
+    assert _dongle.port_of("P1") is None
+    with pytest.raises(ValueError, match="usbserial-1130.*usbserial-1440.*airhand list"):
+        Dongle()
 
-    monkeypatch.setattr(_dongle.list_ports, "comports", lambda: [cp2102_port(), other_usb_port()])
-    real_open = _dongle._open_serial
-    monkeypatch.setattr(_dongle, "_open_serial", lambda *_a, **_kw: pytest.fail("discovery must never open ports"))
-    assert serial_numbers() == []
-    assert _dongle.port_of("CP2102-SERIAL") == fake.port
 
-    monkeypatch.setattr(_dongle, "_open_serial", real_open)
-    Dongle("CP2102-SERIAL").tap(0.5, 0.5)
+def test_the_only_board_without_a_usb_serial_is_opened_by_its_port(plugged, monkeypatch):
+    fake = plugged()
+    monkeypatch.setattr(_dongle.list_ports, "comports", lambda: [_port(fake.port, 0x1A86, 0x7523)])
+    Dongle().tap(0.5, 0.5)
     assert fake.commands == [("tap", "0.5000", "0.5000")]

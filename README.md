@@ -18,11 +18,11 @@ your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────
 
 ## Quick start
 
-1. **Flash the ESP32** (hands-free over USB via `esptool`; no button presses, and paired phones stay paired across updates):
+1. **Set up the ESP32.** Plug it in and flash it over USB. You need no button presses, and paired phones stay paired across updates:
 
    ```sh
-   pip install "airhand[update]"
-   airhand update --port /dev/cu.usbserial-1130   # or omit --port if USB product string is programmed to "airhand"
+   pip install airhand
+   airhand setup
    ```
 
 2. **Pair your phone.** Open Bluetooth settings on your iPhone or Android phone and select **airhand** (no passkey needed).
@@ -36,7 +36,7 @@ your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────
    from airhand import Dongle
 
    with Dongle(touch=True) as dongle:
-       # HID control (unchanged from v0.1)
+       # HID control
        dongle.media("home")
        dongle.tap(0.5, 0.3)
        dongle.type_text("hello\n")
@@ -54,14 +54,18 @@ your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────
 
 - **Phone → Mac (`record` / `stream_audio`):** captures decoded mono PCM from A2DP Sink (media/app sound, downmixed 2:1 to mono 22.05/24 kHz so 921600 baud never overflows) or HFP Hands-Free (16 kHz wideband mSBC / 8 kHz CVSD call audio). If the phone stays silent, `record()` returns an empty `AudioClip`; any ring-buffer or queue drops are counted in `clip.dropped` and `audio_status()`.
 - **Mac → Phone mic (`play`):** accepts a `.wav` path, WAV bytes, `AudioClip`, or raw 16-bit PCM bytes, automatically resamples to the negotiated HFP rate (16 kHz or 8 kHz mono), opens SCO if needed (restoring it afterwards), and streams paced in real time into the phone's Bluetooth headset microphone.
-- **Discovery safety:** `serial_numbers()` only lists USB devices whose product string is `airhand` and never opens or writes to unrelated serial ports. For stock ESP32 boards (CP2102N/CH340/FTDI), pass `port=` or `serial=` (the USB serial number), or program the CP2102N product string to `airhand` once.
 - **App routing:** phones route their microphone to a Bluetooth headset only for apps that request Bluetooth audio (calls, VoIP, voice assistants, and apps using `AVAudioSession` Bluetooth HFP / Android `setCommunicationDevice`).
 - **Simultaneous HID + audio:** control lines and `0xFF 0xFE` binary audio frames are multiplexed on the same USB serial link, so `tap()`, `key()`, and `swipe()` continue working while recording or playing audio.
+
+## Finding the board
+
+`airhand list` shows each plugged-in ESP32 board and the firmware it runs. A board is found by its USB-UART bridge: CP210x, CH340, CH9102 or CH343. With one board, `Dongle()` and `airhand setup` need no arguments. With several, give `serial=` (the USB serial number that `airhand list` shows) or `port=`. `serial_numbers()` and `port_of()` read the OS port list and never open a port.
 
 ## CLI
 
 ```sh
-airhand update [--port /dev/cu.SLAB_USBtoUART] [--firmware path/to/firmware.zip]
+airhand list
+airhand setup [--port /dev/cu.usbserial-1130] [--firmware path/to/firmware.zip] [--force]
 airhand hosts
 airhand use "iPhone"          # restrict BLE HID to one paired host, or "any"
 airhand audio status
@@ -89,7 +93,7 @@ with zipfile.ZipFile("firmware.zip", "w", zipfile.ZIP_DEFLATED) as zf:
     zf.write("firmware/build/partition_table/partition-table.bin", "partition-table.bin")
     zf.write("firmware/build/airhand.bin", "airhand.bin")
 '
-airhand update --firmware firmware.zip
+airhand setup --firmware firmware.zip
 ```
 
 ## Tests

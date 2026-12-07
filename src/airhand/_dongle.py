@@ -18,7 +18,13 @@ from serial.tools import list_ports
 from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, AudioClip, StreamDemux, encode_frame
 
 FIRMWARE = "airhand"
-USB_PRODUCT = "airhand"
+# The USB-UART bridges of ESP32 boards, by USB vendor and product ID.
+BRIDGES = {
+    (0x10C4, 0xEA60): "CP210x",
+    (0x1A86, 0x7523): "CH340",
+    (0x1A86, 0x55D4): "CH9102",
+    (0x1A86, 0x55D3): "CH343",
+}
 # A client works with firmware of its own minor series; until 1.0.0 a minor release may change the protocol.
 FIRMWARE_SERIES = "0.2"
 BAUDRATE = 921600
@@ -169,29 +175,31 @@ class _AudioStream:
 def _open_serial(port: str, *, baudrate: int = BAUDRATE, timeout: float = POLL_S) -> Serial:
     """Opens a serial port without changing DTR/RTS (clearing DTR before RTS resets ESP32-DevKitC)."""
     try:
-        return Serial(port, baudrate=baudrate, timeout=timeout)
+        return Serial(port, baudrate=baudrate, timeout=timeout, exclusive=True)
     except OSError as exc:
         # macOS pseudo-terminals (/dev/ttys*) reject IOSSIOSPEED (ENOTTY) above 230400.
         if exc.errno != errno.ENOTTY or not port.startswith("/dev/ttys") or baudrate == 115200:
             raise
-        return Serial(port, baudrate=115200, timeout=timeout)
+        return Serial(port, baudrate=115200, timeout=timeout, exclusive=True)
 
 
 class Dongle:
     """One ESP32 airhand dongle on USB serial: HID control plus Bluetooth A2DP/HFP audio.
 
-    Positions are fractions of the host's screen, 0.0 to 1.0. Give the dongle's ``serial`` (ESP32 chip ID or
-    USB serial number) or a fixed ``port``; with neither, the one plugged-in dongle is used.
+    Positions are fractions of the host's screen, 0.0 to 1.0. Give the board's USB ``serial`` number or its
+    ``port``; with neither, the one plugged-in ESP32 board is used.
     With ``touch``, taps and swipes reach the host as a touch screen, as Android needs, instead of a pointer.
     """
 
     _series: str | None = FIRMWARE_SERIES
+    _sets_mode = True
 
     def __init__(self, serial: str | None = None, *, port: str | None = None, touch: bool = False) -> None:
         if serial is not None and port is not None:
             raise ValueError("give serial or port, not both")
         if port is None and serial is None:
-            serial = _only_dongle()
+            board = only_board()
+            serial, port = (board.serial, None) if board.serial else (None, board.port)
         self._find_port: Callable[[], str | None] = (lambda: port) if port else (lambda: port_of(serial))
         self._lock = threading.Lock()
         self._tx_lock = threading.Lock()
@@ -497,7 +505,8 @@ class Dongle:
             reply = self._exchange(("version",), REPLY_WAIT_S)
         except OSError as exc:
             self._drop_link()
-            raise DongleLost(f"Could not open the dongle on {port}: {exc}") from exc
+            reason = "another program holds it" if exc.errno == errno.EAGAIN else exc
+            raise DongleLost(f"Could not open the dongle on {port}: {reason}") from exc
         return self._verify_and_configure(reply, port)
 
     def _wait_port(self, wait_s: float) -> str:
@@ -521,12 +530,8 @@ class Dongle:
     def _verify_and_configure(self, reply: tuple[str, str] | None, port: str) -> str:
         try:
             identity = _checked_identity(reply, port, self._series)
-            wanted = "touch" if self._touch else "pointer"
-            mode = self._exchange(("mode", wanted), REPLY_WAIT_S)
-            if mode is None:
-                raise OSError(f"no reply to 'mode {wanted}'")
-            if mode != ("ok", "") and self._touch:
-                raise WrongFirmware(f"The dongle on {port} runs {identity}; touch needs {FIRMWARE} 0.2.0 or later")
+            if self._sets_mode:
+                self._set_mode(identity, port)
         except WrongFirmware:
             self._drop_link()
             raise
@@ -534,6 +539,14 @@ class Dongle:
             self._drop_link()
             raise DongleLost(f"Could not open the dongle on {port}: {exc}") from exc
         return identity
+
+    def _set_mode(self, identity: str, port: str) -> None:
+        wanted = "touch" if self._touch else "pointer"
+        mode = self._exchange(("mode", wanted), REPLY_WAIT_S)
+        if mode is None:
+            raise OSError(f"no reply to 'mode {wanted}'")
+        if mode != ("ok", "") and self._touch:
+            raise WrongFirmware(f"The dongle on {port} runs {identity}; touch needs {FIRMWARE} 0.2.0 or later")
 
     def _exchange(self, words: tuple[str, ...], wait_s: float, *, recover: bool = False) -> tuple[str, str] | None:
         request_id = self._send(words)
@@ -731,38 +744,52 @@ def _validate_audio_source(source: str) -> None:
         raise Refused(f"Unknown audio source '{source}'; expected one of {allowed}", "bad args")
 
 
-def ports(serial: str | None = None, product: str = USB_PRODUCT) -> list:
-    """The plugged-in ports whose USB product string is ``product`` (passive OS lookup; never opens ports)."""
-    return [
-        port
-        for port in list_ports.comports()
-        if getattr(port, "product", None) == product and port.serial_number and serial in (None, port.serial_number)
-    ]
+@dataclass(frozen=True)
+class Board:
+    port: str
+    serial: str | None
+    bridge: str
+
+
+def boards(serial: str | None = None) -> list[Board]:
+    """The plugged-in ESP32 boards, found by their USB-UART bridge; no port is opened."""
+    found: dict[tuple, Board] = {}
+    for port in sorted(list_ports.comports(), key=lambda p: p.device):
+        bridge = BRIDGES.get((port.vid, port.pid))
+        if bridge is None or serial not in (None, port.serial_number):
+            continue
+        # A vendor driver adds a second node for the same board.
+        same_board = (port.vid, port.pid, port.serial_number, port.location or port.device)
+        found.setdefault(same_board, Board(port.device, port.serial_number or None, bridge))
+    return list(found.values())
 
 
 def port_of(serial_number: str | None) -> str | None:
-    """The serial port with this USB serial number, or None when not plugged in (never probes ports)."""
+    """The port of the ESP32 board with this USB serial number, or None when it is not plugged in."""
     if serial_number is None:
         return None
-    for port in list_ports.comports():
-        if port.serial_number == serial_number:
-            return port.device
-    return None
+    return next((board.port for board in boards(serial_number)), None)
 
 
 def serial_numbers() -> list[str]:
-    """The USB serial numbers of the plugged-in airhand dongles (passive OS lookup; never opens ports)."""
-    return sorted(port.serial_number for port in ports())
+    """The USB serial numbers of the plugged-in ESP32 boards; no port is opened."""
+    return sorted(board.serial for board in boards() if board.serial)
 
 
-def _only_dongle() -> str:
-    found = serial_numbers()
+def no_board() -> DongleLost:
+    bridges = ", ".join(sorted(set(BRIDGES.values())))
+    return DongleLost(f"No ESP32 board is plugged in (for a USB bridge other than {bridges}, give its port)")
+
+
+def only_board() -> Board:
+    found = boards()
     if not found:
-        raise DongleLost(
-            "No airhand dongle is plugged in (for an unlabelled ESP32 USB-UART bridge, pass port= or serial=)"
-        )
+        raise no_board()
     if len(found) > 1:
-        raise ValueError(f"Several airhand dongles are plugged in ({', '.join(found)}); give the serial number of one")
+        listed = ", ".join(f"{board.port} ({board.serial})" if board.serial else board.port for board in found)
+        raise ValueError(
+            f"Several ESP32 boards are plugged in: {listed}. Give the serial or port of one; airhand list shows them"
+        )
     return found[0]
 
 
@@ -795,11 +822,10 @@ def _checked_identity(reply: tuple[str, str] | None, port: str, series: str | No
     running = words[1].rsplit(".", 1)[0] if len(words) > 1 else ""
     if len(words) < 2 or words[0] != FIRMWARE:
         raise WrongFirmware(
-            f"The dongle on {port} does not run {FIRMWARE} firmware (it answered {reply!r} to 'version'). "
-            f"Flash it: airhand update --port {port}"
+            f"The ESP32 on {port} does not run {FIRMWARE} firmware; set it up: airhand setup --port {port}"
         )
     if series not in (None, running):
         raise WrongFirmware(
-            f"The dongle on {port} runs {' '.join(words)}; this client needs {FIRMWARE_SERIES}.x. Run 'airhand update'."
+            f"The ESP32 on {port} runs {' '.join(words)}; this client needs {FIRMWARE_SERIES}.x. Run: airhand setup"
         )
     return " ".join(words)

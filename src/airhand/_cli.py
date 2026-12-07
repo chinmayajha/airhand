@@ -1,15 +1,17 @@
 import argparse
 import sys
 
-from airhand._dongle import AirhandError, Dongle, Host
-from airhand._update import update
+from airhand._dongle import AirhandError, Board, Dongle, DongleLost, Host, boards, no_board
+from airhand._update import running_identity, shipped_version, update
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        if args.command == "update":
-            return _run_update(args)
+        if args.command == "list":
+            return _run_list()
+        if args.command in {"setup", "update"}:
+            return _run_setup(args)
         if args.command in {"hosts", "use"}:
             return _run_hosts(args)
         return _run_audio(args)
@@ -22,7 +24,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="airhand")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    install = _subparser(commands, "update", "flash airhand ESP32 firmware over USB")
+    commands.add_parser("list", help="list the plugged-in ESP32 boards and the firmware each runs (opens each one)")
+
+    install = _subparser(commands, "setup", "flash the airhand firmware onto an ESP32 over USB", aliases=["update"])
     install.add_argument("--firmware", help="a firmware.zip bundle or airhand.bin to flash instead")
     install.add_argument("--force", action="store_true", help="flash even if already on this version")
 
@@ -43,10 +47,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _subparser(subparsers, name: str, help_text: str) -> argparse.ArgumentParser:
-    sub = subparsers.add_parser(name, help=help_text)
-    sub.add_argument("--serial", help="the dongle's chip ID or USB serial number")
-    sub.add_argument("--port", help="the dongle's serial port, e.g. /dev/cu.SLAB_USBtoUART")
+def _subparser(subparsers, name: str, help_text: str, **kwargs) -> argparse.ArgumentParser:
+    sub = subparsers.add_parser(name, help=help_text, **kwargs)
+    sub.add_argument("--serial", help="the board's USB serial number, as airhand list shows it")
+    sub.add_argument("--port", help="the board's serial port, e.g. /dev/cu.usbserial-1130")
     return sub
 
 
@@ -55,10 +59,38 @@ def _show(sent: int, total: int) -> None:
     print(f"\rFlashing {pct}%", end="", flush=True)
 
 
-def _run_update(args: argparse.Namespace) -> int:
+def _run_setup(args: argparse.Namespace) -> int:
     identity = update(args.serial, port=args.port, firmware=args.firmware, force=args.force, progress=_show)
     print(f"\r{identity}")
+    with Dongle(args.serial, port=args.port) as dongle:
+        if not dongle.hosts():
+            print('Next: open Bluetooth settings on the phone and pick "airhand".')
     return 0
+
+
+def _run_list() -> int:
+    found = boards()
+    if not found:
+        raise no_board()
+    shipped = shipped_version()
+    rows = [(board.port, board.serial or "-", board.bridge, _state(board, shipped, len(found) > 1)) for board in found]
+    widths = [max(len(row[column]) for row in rows) for column in range(3)]
+    for row in rows:
+        print("  ".join([*(cell.ljust(width) for cell, width in zip(row[:3], widths, strict=True)), row[3]]))
+    return 0
+
+
+def _state(board: Board, shipped: str | None, several: bool) -> str:
+    try:
+        identity = running_identity(board.port)
+    except DongleLost as exc:
+        return str(exc)
+    setup = "airhand setup" + (f" --port {board.port}" if several else "")
+    if identity is None:
+        return f"no airhand firmware; run {setup}"
+    if shipped and identity.split()[1] != shipped:
+        return f"{identity}; run {setup} for {shipped}"
+    return identity
 
 
 def _format_host(host: Host) -> str:
