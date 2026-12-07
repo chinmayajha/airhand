@@ -12,3 +12,4 @@ idf_component_register(
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE PROTO_VERSION="${PROJECT_VER}")
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra)
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=smp_check_auth_req" "-Wl,--wrap=btm_sec_clear_ble_keys")
