@@ -5,9 +5,13 @@ dist/
 build/
 build-host/
 firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
 *.hex
 *.zip
-src/airhand/firmware.bin
+src/airhand/firmware.zip
 .DS_Store
 .pytest_cache/
 .ruff_cache/
+.metrics/
+target/

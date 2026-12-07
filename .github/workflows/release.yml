@@ -22,7 +22,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: airhand-firmware
-      - run: mv airhand-firmware.bin src/airhand/firmware.bin
+      - run: mv airhand-firmware.zip src/airhand/firmware.zip
       - uses: astral-sh/setup-uv@v6
       - run: uv build
       - uses: pypa/gh-action-pypi-publish@release/v1
@@ -37,9 +37,8 @@ jobs:
         with:
           name: airhand-firmware
       - run: |
-          mv airhand-bootloader.zip "airhand-bootloader-${GITHUB_REF_NAME}.zip"
-          mv airhand-firmware.bin "airhand-firmware-${GITHUB_REF_NAME}.bin"
-          gh release create "$GITHUB_REF_NAME" "airhand-bootloader-${GITHUB_REF_NAME}.zip" \
-            "airhand-firmware-${GITHUB_REF_NAME}.bin" --repo "$GITHUB_REPOSITORY" --generate-notes
+          mv airhand-firmware.zip "airhand-firmware-${GITHUB_REF_NAME}.zip"
+          gh release create "$GITHUB_REF_NAME" "airhand-firmware-${GITHUB_REF_NAME}.zip" \
+            --repo "$GITHUB_REPOSITORY" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
