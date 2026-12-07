@@ -452,6 +452,29 @@ void bt_audio_set_chosen(bool active, const uint8_t bda[6])
 	}
 }
 
+/* A headset pages its phone back; with HID up, the board opens audio to the same phone if it paired its Classic side. */
+void bt_audio_follow(const uint8_t bda[6])
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool started = audio_started;
+	bool need_a2dp = a2dp_state == A2DP_IDLE;
+	bool need_hfp = hfp_state == HFP_IDLE;
+	xSemaphoreGive(audio_lock);
+
+	if (!started || !is_classic_bonded(bda) || !peer_allowed(bda)) {
+		return;
+	}
+	esp_bd_addr_t peer;
+
+	memcpy(peer, bda, 6);
+	if (need_a2dp) {
+		esp_a2d_sink_connect(peer);
+	}
+	if (need_hfp) {
+		esp_hf_client_connect(peer);
+	}
+}
+
 void bt_audio_status(char *out, size_t len)
 {
 	enum a2dp_link_state a_st;
