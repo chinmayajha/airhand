@@ -25,7 +25,7 @@ your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────
    airhand setup
    ```
 
-2. **Pair your phone.** Open Bluetooth settings on your iPhone or Android phone and select **airhand HID** (keyboard, pointer and touch), then **airhand audio** (no passkey needed). After that the board reconnects audio by itself whenever the phone connects.
+2. **Pair your phone.** Open Bluetooth settings on your iPhone or Android phone and select **airhand HID 9C7CD2** (keyboard, pointer and touch), then **airhand audio 9C7CD2** (no passkey needed). Each board adds its own code to both names: the last six characters of the id that `airhand list` prints, so you can tell boards apart. After that the board reconnects audio by itself whenever the phone connects.
 
    - **iPhone / iPad:** turn on *Settings → Accessibility → Touch → AssistiveTouch* for the pointer.
    - **Android:** open `Dongle(touch=True)` for direct screen touches; no phone settings needed.
@@ -68,6 +68,8 @@ airhand list
 airhand setup [--port /dev/cu.usbserial-1130] [--firmware path/to/firmware.zip] [--force]
 airhand hosts
 airhand use "Pat's iPhone"    # let only this paired host connect (name or address as hosts shows it), or "any"
+airhand pair                  # pair one more host while a paired one is in range
+airhand forget "Pat's iPhone" # unpair one host
 airhand audio status
 airhand audio record out.wav --seconds 5
 airhand audio play prompt.wav

@@ -17,5 +17,6 @@ void bt_audio_push_tx(const uint8_t *pcm, uint16_t len, uint32_t sample_rate);
 void bt_audio_set_chosen(bool active, const uint8_t bda[6]);
 void bt_audio_follow(const uint8_t bda[6]);
 int bt_audio_unpair(void);
+void bt_audio_forget(const uint8_t bda[6]);
 
 #endif

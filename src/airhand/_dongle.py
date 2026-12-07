@@ -385,6 +385,13 @@ class Dongle:
                 with suppress(AirhandError, OSError):
                     self.sco(False)
 
+    def forget(self, host: str) -> Host:
+        """Forget one paired host (an address or a name); the others stay paired."""
+        target = find_host(self.hosts(), host)
+        with self._lock:
+            self._host_request("forget", target.address)
+        return target
+
     def unpair(self) -> None:
         """Forget every host the dongle has paired with."""
         self._simple("unpair")

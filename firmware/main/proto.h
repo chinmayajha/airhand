@@ -62,6 +62,7 @@ struct proto_ops {
 	/* Lets only list[index] of hosts() connect and drops any other; -1 lets every paired host connect again. */
 	int (*use)(int index);
 	int (*pair)(void);
+	int (*forget)(int index);
 	/* Optional Bluetooth audio callbacks (A2DP sink + HFP hands-free). */
 	void (*audio_status)(char *out, size_t len);
 	int (*audio_rx)(enum proto_audio_src src);

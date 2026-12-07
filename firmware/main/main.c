@@ -22,8 +22,6 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
-#define DEVICE_NAME "airhand audio"
-
 static char chip_id[13];
 
 static void read_chip_id(void)
@@ -77,8 +75,11 @@ static void bt_gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 
 static void init_classic_gap(void)
 {
+	char name[sizeof("airhand audio 000000")];
+
 	esp_bt_gap_register_callback(bt_gap_cb);
-	esp_bt_gap_set_device_name(DEVICE_NAME);
+	snprintf(name, sizeof(name), "airhand audio %s", chip_id + 6);
+	esp_bt_gap_set_device_name(name);
 
 	/* Advertise as Audio/Rendering/Capturing Wearable Headset (minor 0x01) so phones connect A2DP + HFP. */
 	esp_bt_cod_t cod = {
@@ -140,6 +141,7 @@ void app_main(void)
 		.hosts          = bt_hid_hosts,
 		.use            = bt_hid_use,
 		.pair           = bt_hid_pair,
+		.forget         = bt_hid_forget,
 		.audio_status   = bt_audio_status,
 		.audio_rx       = bt_audio_rx,
 		.audio_sco      = bt_audio_sco,
