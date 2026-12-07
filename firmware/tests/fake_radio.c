@@ -1,8 +1,9 @@
-/* Serves main/proto.c + main/frame.c on a pty and logs HID reports and loopback audio for host tests. */
+/* Serves main/proto.c + main/frame.c on a pty with a separate command worker (mirroring uart_link.c). */
 #include "../main/frame.h"
 #include "../main/proto.h"
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,13 +14,30 @@
 #include <pty.h>
 #endif
 
+#define CMD_Q_CAP 16
+
 static FILE *reports;
 static int host_connected;
+static int real_sleep;
 static int master_fd = -1;
 static int chosen = -1;
 static enum proto_audio_src rx_src = AUDIO_SRC_OFF;
-static bool rx_stereo;
 static bool sco_active;
+
+static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t q_ready = PTHREAD_COND_INITIALIZER;
+static char cmd_q[CMD_Q_CAP][FRAME_LINE_MAX + 1];
+static size_t q_head, q_tail, q_count;
+static bool q_closed;
+
+static void write_locked(const void *buf, size_t len)
+{
+	pthread_mutex_lock(&write_lock);
+	ssize_t ignored = write(master_fd, buf, len);
+	(void)ignored;
+	pthread_mutex_unlock(&write_lock);
+}
 
 static int ready(void)
 {
@@ -39,7 +57,9 @@ static int send_report(enum proto_report report, const uint8_t *data, size_t len
 
 static void sleep_ms(uint32_t ms)
 {
-	(void)ms;
+	if (real_sleep && ms > 0) {
+		usleep(ms * 1000u);
+	}
 }
 
 static int unpair(void)
@@ -80,16 +100,21 @@ static const char *rx_src_name(enum proto_audio_src src)
 
 static void audio_status(char *out, size_t len)
 {
-	snprintf(out, len, "a2dp=%s a2dp_rate=44100 a2dp_ch=2 hfp=%s hfp_rate=16000 rx=%s rx_ch=%d tx_ms=0",
+	struct proto_hosts h;
+
+	hosts(&h);
+	const char *peer = h.connected >= 0 ? h.list[h.connected].addr : "none";
+
+	snprintf(out, len,
+		 "a2dp=%s a2dp_rate=44100 a2dp_ch=2 hfp=%s hfp_rate=16000 rx=%s tx_ms=0 rx_drop=0 tx_drop=0 peer=%s",
 		 host_connected ? "connected" : "idle",
 		 !host_connected ? "idle" : (sco_active ? "audio" : "connected"),
-		 rx_src_name(rx_src), rx_stereo ? 2 : 1);
+		 rx_src_name(rx_src), peer);
 }
 
-static int audio_rx(enum proto_audio_src src, bool stereo)
+static int audio_rx(enum proto_audio_src src)
 {
 	rx_src = src;
-	rx_stereo = stereo;
 	return 0;
 }
 
@@ -123,14 +148,50 @@ static const struct proto_ops ops = {
 	.audio_tx_clear = audio_tx_clear,
 };
 
+static void *cmd_worker(void *arg)
+{
+	(void)arg;
+	char line[FRAME_LINE_MAX + 1];
+
+	for (;;) {
+		pthread_mutex_lock(&q_lock);
+		while (q_count == 0 && !q_closed) {
+			pthread_cond_wait(&q_ready, &q_lock);
+		}
+		if (q_count == 0 && q_closed) {
+			pthread_mutex_unlock(&q_lock);
+			return NULL;
+		}
+		memcpy(line, cmd_q[q_head], sizeof(line));
+		q_head = (q_head + 1) % CMD_Q_CAP;
+		q_count--;
+		pthread_mutex_unlock(&q_lock);
+
+		const char *reply = proto_handle(&ops, line);
+
+		if (*reply) {
+			char out[PROTO_REPLY_MAX + 32];
+			int n = snprintf(out, sizeof(out), "%s\n", reply);
+
+			if (n > 0) {
+				write_locked(out, (size_t)n < sizeof(out) ? (size_t)n : sizeof(out) - 1);
+			}
+		}
+	}
+}
+
 static void on_line(const char *line, void *ctx)
 {
 	(void)ctx;
-	const char *reply = proto_handle(&ops, line);
-
-	if (*reply) {
-		dprintf(master_fd, "%s\n", reply);
+	pthread_mutex_lock(&q_lock);
+	if (q_count < CMD_Q_CAP) {
+		strncpy(cmd_q[q_tail], line, FRAME_LINE_MAX);
+		cmd_q[q_tail][FRAME_LINE_MAX] = '\0';
+		q_tail = (q_tail + 1) % CMD_Q_CAP;
+		q_count++;
+		pthread_cond_signal(&q_ready);
 	}
+	pthread_mutex_unlock(&q_lock);
 }
 
 /* Loop back HFP TX audio frames as HFP RX when rx is active, so host tests verify C framing end-to-end. */
@@ -142,8 +203,7 @@ static void on_audio_frame(uint8_t chan, uint8_t meta, const uint8_t *payload, u
 		size_t n = frame_encode(encoded, sizeof(encoded), FRAME_CHAN_HFP_RX, meta, payload, len);
 
 		if (n > 0) {
-			ssize_t written = write(master_fd, encoded, n);
-			(void)written;
+			write_locked(encoded, n);
 		}
 	}
 }
@@ -153,6 +213,7 @@ int main(int argc, char **argv)
 	char name[128];
 	uint8_t chunk[512];
 	struct frame_demux demux;
+	pthread_t worker;
 	int slave;
 
 	if (argc != 3) {
@@ -161,10 +222,12 @@ int main(int argc, char **argv)
 	}
 	reports = fopen(argv[1], "a");
 	host_connected = atoi(argv[2]);
+	real_sleep = getenv("FAKE_RADIO_SLEEP") != NULL;
 	if (!reports || openpty(&master_fd, &slave, name, NULL, NULL) != 0) {
 		perror("fake_radio");
 		return 1;
 	}
+	pthread_create(&worker, NULL, cmd_worker, NULL);
 	frame_demux_init(&demux, on_line, on_audio_frame, NULL);
 	printf("%s\n", name);
 	fflush(stdout);
@@ -172,6 +235,11 @@ int main(int argc, char **argv)
 		ssize_t n = read(master_fd, chunk, sizeof(chunk));
 
 		if (n <= 0) {
+			pthread_mutex_lock(&q_lock);
+			q_closed = true;
+			pthread_cond_signal(&q_ready);
+			pthread_mutex_unlock(&q_lock);
+			pthread_join(worker, NULL);
 			return 0;
 		}
 		frame_demux_feed(&demux, chunk, (size_t)n);

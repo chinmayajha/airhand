@@ -126,6 +126,8 @@ void app_main(void)
 	}
 
 	read_chip_id();
+	bt_hid_prepare();
+	bt_audio_prepare();
 
 	static struct proto_ops ops = {
 		.ready          = bt_hid_ready,
@@ -143,22 +145,23 @@ void app_main(void)
 		.audio_tx_clear = bt_audio_tx_clear,
 	};
 
+	/* Start the serial link before BT init so version and status answer even if BT hangs or fails. */
 	uart_link_init(&ops, bt_audio_push_tx);
+	uart_link_start();
 
 	int bt_err = init_bt_stack();
 
 	if (bt_err != 0) {
 		ops.hid_init_err = bt_err;
+		bt_hid_set_init_err(bt_err);
 		uart_say("evt bt_failed err=%d", bt_err);
-	} else {
-		init_classic_gap();
-		ops.hid_init_err = bt_hid_init(chip_id);
-		int audio_err = bt_audio_init();
-
-		if (audio_err != 0) {
-			uart_say("evt audio_failed err=%d", audio_err);
-		}
+		return;
 	}
+	init_classic_gap();
+	ops.hid_init_err = bt_hid_init(chip_id);
+	int audio_err = bt_audio_init();
 
-	uart_link_start();
+	if (audio_err != 0) {
+		uart_say("evt audio_failed err=%d", audio_err);
+	}
 }
