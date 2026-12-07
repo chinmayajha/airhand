@@ -25,7 +25,7 @@ your computer ──USB serial (921600)──▶ ESP32 ──BLE HID────
    airhand setup
    ```
 
-2. **Pair your phone.** Open Bluetooth settings on your iPhone or Android phone and select **airhand** (no passkey needed). If it is listed twice, select both: one is the keyboard and pointer, the other the audio. After that the board reconnects audio by itself whenever the phone connects.
+2. **Pair your phone.** Open Bluetooth settings on your iPhone or Android phone and select **airhand HID** (keyboard, pointer and touch), then **airhand audio** (no passkey needed). After that the board reconnects audio by itself whenever the phone connects.
 
    - **iPhone / iPad:** turn on *Settings → Accessibility → Touch → AssistiveTouch* for the pointer.
    - **Android:** open `Dongle(touch=True)` for direct screen touches; no phone settings needed.

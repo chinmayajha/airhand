@@ -19,7 +19,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 
-#define DEVICE_NAME "airhand"
+#define DEVICE_NAME "airhand HID"
 #define SEND_TRIES  10
 #define SEND_RETRY_MS 5
 #define NVS_NS      "airhand"

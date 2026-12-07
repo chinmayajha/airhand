@@ -22,7 +22,7 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
-#define DEVICE_NAME "airhand"
+#define DEVICE_NAME "airhand audio"
 
 static char chip_id[13];
 
