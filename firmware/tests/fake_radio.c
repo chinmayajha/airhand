@@ -88,6 +88,12 @@ static int use(int index)
 	return 0;
 }
 
+static int pair(void)
+{
+	chosen = -1;
+	return 0;
+}
+
 static const char *rx_src_name(enum proto_audio_src src)
 {
 	switch (src) {
@@ -142,6 +148,7 @@ static const struct proto_ops ops = {
 	.hid_init_err = 0,
 	.hosts = hosts,
 	.use = use,
+	.pair = pair,
 	.audio_status = audio_status,
 	.audio_rx = audio_rx,
 	.audio_sco = audio_sco,

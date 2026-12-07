@@ -12,7 +12,7 @@ def main(argv: list[str] | None = None) -> int:
             return _run_list()
         if args.command in {"setup", "update"}:
             return _run_setup(args)
-        if args.command in {"hosts", "use"}:
+        if args.command in {"hosts", "use", "pair"}:
             return _run_hosts(args)
         return _run_audio(args)
     except (AirhandError, ValueError) as exc:
@@ -34,6 +34,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     choose = _subparser(commands, "use", "let only one paired host connect, or 'any' to let them all")
     choose.add_argument("host", help="the host's name or address, or 'any'")
+
+    _subparser(commands, "pair", "pair one more host: the paired ones stay out until it has paired")
 
     audio = commands.add_parser("audio", help="Bluetooth audio tools (status, record, play)")
     sub = audio.add_subparsers(dest="audio_cmd", required=True)
@@ -103,6 +105,10 @@ def _run_hosts(args: argparse.Namespace) -> int:
         if args.command == "use":
             chosen = dongle.use(None if args.host == "any" else args.host)
             print(f"Connected to {chosen.name or chosen.address}" if chosen else "Any paired host may connect")
+            return 0
+        if args.command == "pair":
+            print('In the new host\'s Bluetooth settings select "airhand HID", then "airhand audio".')
+            print(f"Paired {_format_host(dongle.pair())}")
             return 0
         for host in dongle.hosts():
             print(_format_host(host))

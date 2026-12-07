@@ -306,6 +306,22 @@ class Dongle:
             "not connected",
         )
 
+    def pair(self, wait_s: float = 120.0) -> Host:
+        """Turn away every paired host until a new one pairs, and let only that one connect."""
+        known = {h.address for h in self.hosts()}
+        with self._lock:
+            self._host_request("use", "new")
+        deadline = time.monotonic() + wait_s
+        while time.monotonic() < deadline:
+            new = next((h for h in self.hosts() if h.connected and h.address not in known), None)
+            if new and int(self.status().get("sec", "0")) >= 2:
+                return new
+            time.sleep(POLL_S)
+        raise HostUnavailable(
+            f"No new host paired within {wait_s:g} s: select airhand HID in its Bluetooth settings",
+            "not connected",
+        )
+
     def audio_status(self) -> dict[str, str]:
         """Bluetooth audio state: A2DP sink, HFP hands-free, sample rates and RX/TX status."""
         return _fields(self._simple_data("audio", "status"))

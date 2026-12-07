@@ -139,6 +139,7 @@ void app_main(void)
 		.hid_init_err   = 0,
 		.hosts          = bt_hid_hosts,
 		.use            = bt_hid_use,
+		.pair           = bt_hid_pair,
 		.audio_status   = bt_audio_status,
 		.audio_rx       = bt_audio_rx,
 		.audio_sco      = bt_audio_sco,

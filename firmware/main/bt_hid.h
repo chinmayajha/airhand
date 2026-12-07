@@ -16,6 +16,7 @@ int bt_hid_unpair(void);
 void bt_hid_status(char *out, size_t len);
 void bt_hid_hosts(struct proto_hosts *out);
 int bt_hid_use(int index);
+int bt_hid_pair(void);
 void bt_hid_record_peer_name(const uint8_t bda[6], const char *name);
 bool bt_hid_is_bonded(const uint8_t bda[6]);
 
