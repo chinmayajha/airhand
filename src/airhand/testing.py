@@ -232,6 +232,9 @@ class FakeDongle:
         return f"ok count={len(self.hosts)} use={self.chosen or 'any'} conn={connected or 'none'}"
 
     def _use_reply(self, arg: str, addresses: list[str]) -> str:
+        if arg == "new":
+            self.chosen = None
+            return "ok"
         if arg != "any" and arg.upper() not in addresses:
             return "err unknown host"
         self.chosen = None if arg == "any" else arg.upper()

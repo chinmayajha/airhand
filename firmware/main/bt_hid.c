@@ -109,6 +109,8 @@ static bool peer_secure;
 static uint8_t peer_bda[6];
 static uint16_t interval_units;
 static bool has_chosen;
+/* While set, every bonded host is turned away, so a host that is new can pair although a bonded one is in range. */
+static bool pairing;
 static uint8_t chosen_bda[6];
 static struct peer_name saved_names[PROTO_HOSTS_MAX];
 
@@ -270,6 +272,22 @@ static void request_fast_interval(const uint8_t bda[6])
 	esp_ble_gap_update_conn_params(&params);
 }
 
+static void choose_paired(const uint8_t bda[6], const uint8_t identity[6])
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool paired = pairing;
+
+	if (paired) {
+		pairing = false;
+		has_chosen = true;
+		memcpy(chosen_bda, bda, 6);
+	}
+	xSemaphoreGive(state_lock);
+	if (paired) {
+		bt_audio_set_chosen(true, identity);
+	}
+}
+
 static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
 	switch (event) {
@@ -291,6 +309,7 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 
 			uart_say("evt security sec=2");
 			if (peer_identity(param->ble_security.auth_cmpl.bd_addr, identity)) {
+				choose_paired(param->ble_security.auth_cmpl.bd_addr, identity);
 				bt_audio_follow(identity);
 			}
 		} else {
@@ -312,9 +331,11 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 {
 	if (event == ESP_GATTS_CONNECT_EVT) {
 		bool reject = false;
+		uint8_t identity[6];
+		bool bonded = peer_identity(param->connect.remote_bda, identity);
 
 		xSemaphoreTake(state_lock, portMAX_DELAY);
-		if (has_chosen && !bda_eq(chosen_bda, param->connect.remote_bda)) {
+		if (pairing ? bonded : has_chosen && !bda_eq(chosen_bda, param->connect.remote_bda)) {
 			reject = true;
 		} else if (!peer_connected) {
 			peer_connected = true;
@@ -481,6 +502,7 @@ int bt_hid_unpair(void)
 	uint8_t active[6];
 	memcpy(active, peer_bda, 6);
 	has_chosen = false;
+	pairing = false;
 	memset(saved_names, 0, sizeof(saved_names));
 	save_names();
 	xSemaphoreGive(state_lock);
@@ -568,10 +590,36 @@ void bt_hid_hosts(struct proto_hosts *out)
 	free(list);
 }
 
+int bt_hid_pair(void)
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool started = bt_started;
+	bool drop = peer_connected;
+	uint8_t active[6];
+
+	memcpy(active, peer_bda, 6);
+	if (started) {
+		pairing = true;
+		has_chosen = false;
+	}
+	xSemaphoreGive(state_lock);
+	if (!started) {
+		return -ENOTCONN;
+	}
+	bt_audio_set_chosen(false, NULL);
+	if (drop) {
+		esp_ble_gap_disconnect(active);
+	} else {
+		start_adv();
+	}
+	return 0;
+}
+
 int bt_hid_use(int index)
 {
 	xSemaphoreTake(state_lock, portMAX_DELAY);
 	bool started = bt_started;
+	pairing = false;
 	if (index < 0) {
 		has_chosen = false;
 		bool need_adv = started && !peer_connected;

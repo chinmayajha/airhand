@@ -751,6 +751,9 @@ static const char *cmd_use(const struct proto_ops *ops, char *args)
 	if (strcmp(args, "any") == 0) {
 		return done(ops->use(-1));
 	}
+	if (strcmp(args, "new") == 0) {
+		return done(ops->pair());
+	}
 	ops->hosts(&h);
 	for (int i = 0; i < h.count; i++) {
 		if (same_addr(h.list[i].addr, args)) {
