@@ -94,7 +94,7 @@ def test_a_missing_dongle_is_reported_lost(plugged):
 
 def test_other_refusals_keep_their_reason(plugged):
     fake = plugged()
-    fake._reply = lambda words: "err partial 1/2 failed -5" if words[0] == "tap" else "ok airhand 0.1.0 id=X"
+    fake._reply = lambda words: "err partial 1/2 failed -5" if words[0] == "tap" else "ok airhand 0.2.0 id=X"
     with pytest.raises(Refused) as refused:
         Dongle(port=fake.port).tap(0.5, 0.5)
     assert refused.value.reason == "partial 1/2 failed -5"
@@ -118,31 +118,34 @@ def test_opening_sets_the_mode_whatever_the_last_client_left(plugged, left_in, t
     assert fake.mode == expected
 
 
-def test_touch_needs_firmware_that_has_it(plugged):
-    fake = plugged(firmware="airhand 0.1.1")
-    with pytest.raises(WrongFirmware, match="0.1.2"):
-        Dongle(port=fake.port, touch=True)
+def test_old_series_firmware_is_refused(plugged):
+    fake = plugged(firmware="airhand 0.1.7")
+    with pytest.raises(WrongFirmware, match="0.2.x"):
+        Dongle(port=fake.port)
 
 
-@pytest.mark.parametrize("ask", [lambda d: d.hosts(), lambda d: d.use("Pixel"), lambda d: d.use(None)])
-def test_choosing_a_host_needs_firmware_that_has_it(plugged, ask):
-    with pytest.raises(Unsupported, match="airhand update"):
-        ask(Dongle(port=plugged().port))
+def test_esp32_usb_bridge_is_discovered_by_chip_id(plugged, monkeypatch):
+    fake = plugged(serial_number="A4CF12345678")
 
-
-def test_a_dongle_is_found_where_ports_list_no_product_name(plugged, monkeypatch):
-    fake = plugged(serial_number="WIN")
-
-    def windows_port(serial_number, pid):
+    def cp2102_port():
         return type(
             "Port",
             (),
-            {"serial_number": serial_number, "device": fake.port, "product": None, "vid": 0x2FE3, "pid": pid},
+            {
+                "serial_number": "0001",
+                "device": fake.port,
+                "product": "CP2102N USB to UART Bridge Controller",
+                "vid": 0x10C4,
+                "pid": 0xEA60,
+            },
         )
 
-    monkeypatch.setattr(
-        _dongle.list_ports, "comports", lambda: [windows_port("WIN", 0x0004), windows_port("ZEPHYR", 0x0001)]
-    )
-    assert serial_numbers() == ["WIN"]
+    def other_usb_port():
+        return type(
+            "Port", (), {"serial_number": "OTHER", "device": "/dev/null", "product": "Printer", "vid": 0x9999, "pid": 1}
+        )
+
+    monkeypatch.setattr(_dongle.list_ports, "comports", lambda: [cp2102_port(), other_usb_port()])
+    assert serial_numbers() == ["A4CF12345678"]
     Dongle().tap(0.5, 0.5)
     assert fake.commands == [("tap", "0.5000", "0.5000")]

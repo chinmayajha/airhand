@@ -35,7 +35,8 @@ def radio(tmp_path_factory) -> Path:
             "-o",
             str(binary),
             str(FIRMWARE / "tests" / "fake_radio.c"),
-            str(FIRMWARE / "src" / "proto.c"),
+            str(FIRMWARE / "main" / "proto.c"),
+            str(FIRMWARE / "main" / "frame.c"),
         ],
         check=True,
     )
@@ -231,3 +232,22 @@ def test_without_a_host_nothing_is_sent(serve, fast):
         dongle.tap(0.5, 0.5)
     dongle.close()
     assert radio.reports() == []
+
+
+def test_c_audio_framing_and_protocol_loopback(serve):
+    radio = serve()
+    pcm = bytes(range(256)) * 2  # 512 bytes = 256 mono 16-bit samples
+    with Dongle(port=radio.port) as dongle:
+        assert dongle.audio_status()["hfp"] == "connected"
+        dongle.sco(True)
+        assert dongle.audio_status()["hfp"] == "audio"
+        with dongle.stream_audio(source="hfp") as chunks:
+            dongle.play(pcm, sample_rate=16000, open_sco=False, wait=False)
+            got = bytearray()
+            while len(got) < len(pcm):
+                got.extend(next(chunks).pcm)
+        assert bytes(got) == pcm
+        dongle.sco(False)
+        assert dongle.audio_status()["hfp"] == "connected"
+        with pytest.raises(Refused):
+            dongle._simple("audio", "bogus")
