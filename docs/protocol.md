@@ -46,7 +46,7 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `host` | `<index>` | Replies `ok addr=<addr> name=<name>`. |
 | `use` | `<addr\|any>` | Restricts BLE HID and Classic audio connections to one paired host, or `any`. |
 | `unpair` | | Forgets every paired BLE and Classic Bluetooth host. |
-| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp tx_ms=<ms> rx_drop=<n> tx_drop=<n> peer=<addr\|none> call=idle\|incoming\|outgoing\|active`. |
+| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp tx_ms=<ms> rx_drop=<n> tx_drop=<n> peer=<addr\|none> call=idle\|incoming\|outgoing\|active`. `tx_drop` counts the microphone frames that the transmit ring had no room for. The stack takes frames out of the ring before it can discard them, so `tx_drop=0` does not prove that the frames went out on the air (see [audio-after-restart.md](audio-after-restart.md)). |
 | `audio rx` | `<off\|auto\|a2dp\|hfp>` | Starts or stops streaming phone audio back to the host as binary frames. A2DP media goes out as the phone's own SBC frames (44.1 or 48 kHz, at most 345 kbit/s, which 921600 baud carries; decoded PCM would not fit). HFP call audio goes out as mono PCM. |
 | `audio sco` | `<on\|off>` | Opens or closes the HFP SCO voice channel to the connected phone. Replies `err not connected` if HFP is idle. |
 | `audio tx clear` | | Discards queued outgoing HFP microphone PCM on the dongle. |
