@@ -17,7 +17,7 @@ from airhand._dongle import (
     port_of,
     serial_numbers,
 )
-from airhand._frame import AudioClip
+from airhand._frame import AudioClip, LinkEvent
 from airhand._update import update
 
 __all__ = [
@@ -31,6 +31,7 @@ __all__ = [
     "DongleLost",
     "Host",
     "HostUnavailable",
+    "LinkEvent",
     "Refused",
     "Unsupported",
     "WrongFirmware",

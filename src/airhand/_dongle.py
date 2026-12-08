@@ -15,7 +15,7 @@ from pathlib import Path
 from serial import Serial
 from serial.tools import list_ports
 
-from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, AudioClip, StreamDemux, encode_frame
+from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, AudioClip, LinkEvent, StreamDemux, encode_frame
 from airhand._sbc import SbcDecoder
 
 FIRMWARE = "airhand"
@@ -42,6 +42,7 @@ TX_CHUNK_SAMPLES = 240  # 15 ms @ 16 kHz (480 bytes), 30 ms @ 8 kHz
 TX_PREBUFFER_S = 0.09
 AUDIO_SOURCES = frozenset({"auto", "a2dp", "hfp"})
 _STREAM_EOF = object()
+SOUND_LINKS = {"a2dp": "media", "hfp": "call"}
 # A host that reconnects encrypts the link a moment later.
 HOST_COMING_UP = frozenset({"not connected", "not secure"})
 
@@ -170,8 +171,11 @@ def _host_entry(data: str) -> tuple[str, str]:
 
 @dataclass
 class _AudioStream:
-    queue: queue.Queue[AudioClip | object]
+    queue: queue.Queue[AudioClip | LinkEvent | object]
     dropped: int = 0
+    board_dropped: int = 0
+    board_base: int = 0
+    events: bool = False
     media: SbcDecoder = field(default_factory=SbcDecoder)
 
 
@@ -354,13 +358,17 @@ class Dongle:
         self._simple("call", "tones", digits)
 
     @contextmanager
-    def _rx_stream(self, source: str) -> Iterator[tuple[_AudioStream, int]]:
+    def _rx_stream(self, source: str, events: bool = False) -> Iterator[tuple[_AudioStream, int]]:
         _validate_audio_source(source)
         running = self.identity.split()[1]
         if source != "hfp" and tuple(map(int, running.split("."))) < MEDIA_FRAMES_SINCE:
             raise WrongFirmware(f"Firmware {running} sends media sound in an older form. Run: airhand setup")
-        start_drops = _rx_drop_count(self.audio_status())
-        stream = _AudioStream(queue.Queue(maxsize=AUDIO_QUEUE_MAX))
+        status = self.audio_status()
+        start_drops = _rx_drop_count(status)
+        stream = _AudioStream(queue.Queue(maxsize=AUDIO_QUEUE_MAX), board_base=start_drops, events=events)
+        if events:
+            for key, link in SOUND_LINKS.items():
+                stream.queue.put_nowait(LinkEvent(link, status.get(key, "idle"), time.monotonic()))
         with self._audio_lock:
             self._audio_stream = stream
         try:
@@ -373,9 +381,14 @@ class Dongle:
                 self._simple("audio", "rx", "off")
 
     @contextmanager
-    def stream_audio(self, *, source: str = "auto") -> Iterator[Iterator[AudioClip]]:
-        """Stream live audio from the phone (A2DP media, HFP call audio) as :class:`AudioClip` chunks."""
-        with self._rx_stream(source) as (stream, _start_drops):
+    def stream_audio(self, *, source: str = "auto", events: bool = False) -> Iterator[Iterator[AudioClip | LinkEvent]]:
+        """Stream live audio from the phone (A2DP media, HFP call audio) as :class:`AudioClip` chunks.
+
+        Each chunk has its ``channel`` (``media`` or ``call``), its arrival time ``at`` and the count of blocks
+        ``dropped`` since the stream started. With ``events``, a :class:`LinkEvent` gives the state of each sound
+        link at the start and at each change, so that silence and a lost link are not the same.
+        """
+        with self._rx_stream(source, events) as (stream, _start_drops):
             yield _queue_iter(stream.queue)
 
     def record(
@@ -399,15 +412,22 @@ class Dongle:
         *,
         sample_rate: int | None = None,
         open_sco: bool = True,
-    ) -> None:
-        """Stream audio in real time into the phone's Bluetooth headset microphone over HFP SCO."""
+        wait_s: float = HOST_WAIT_S,
+        keep_open: bool = False,
+    ) -> int:
+        """Stream audio in real time into the phone's Bluetooth headset microphone over HFP SCO.
+
+        Waits ``wait_s`` for the voice channel; ``keep_open`` leaves a channel that this call opened.
+        Returns the count of audio blocks that the board could not send.
+        """
         clip = _coerce_clip(audio, sample_rate)
-        rate, opened_sco = self._prepare_hfp_tx(open_sco)
-        mono = clip.resampled(rate, channels=1)
+        status, opened_sco = self._prepare_hfp_tx(open_sco, wait_s)
+        mono = clip.resampled(int(status.get("hfp_rate", "16000")), channels=1)
         try:
             self._send_audio_frames(mono)
+            return max(0, _drop_count(self.audio_status(), "tx_drop") - _drop_count(status, "tx_drop"))
         finally:
-            if opened_sco:
+            if opened_sco and not keep_open:
                 with suppress(AirhandError, OSError):
                     self.sco(False)
 
@@ -433,7 +453,7 @@ class Dongle:
                     log.debug("reset on close failed: %s", exc)
             self._drop_link()
 
-    def _prepare_hfp_tx(self, open_sco: bool) -> tuple[int, bool]:
+    def _prepare_hfp_tx(self, open_sco: bool, wait_s: float) -> tuple[dict[str, str], bool]:
         st = self.audio_status()
         hfp = st.get("hfp", "idle")
         if hfp == "idle":
@@ -446,17 +466,17 @@ class Dongle:
             if open_sco:
                 self.sco(True)
                 opened = True
-            st = self._wait_sco_active()
-        return int(st.get("hfp_rate", "16000")), opened
+            st = self._wait_sco_active(wait_s)
+        return st, opened
 
-    def _wait_sco_active(self) -> dict[str, str]:
-        deadline = time.monotonic() + HOST_WAIT_S
+    def _wait_sco_active(self, wait_s: float) -> dict[str, str]:
+        deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             st = self.audio_status()
             if st.get("hfp") == "audio":
                 return st
             time.sleep(POLL_S)
-        raise HostUnavailable("HFP SCO voice channel did not open in time", "not connected")
+        raise HostUnavailable(f"The host did not open the voice channel in {wait_s:g} s", "no voice channel")
 
     def _fw_rx_drops(self) -> int:
         try:
@@ -661,6 +681,9 @@ class Dongle:
 
     def _on_line(self, line: str) -> None:
         reply_id, _, rest = line.partition(" ")
+        if reply_id == "evt":
+            self._on_event(rest)
+            return
         status, _, data = rest.partition(" ")
         if status in ("ok", "err"):
             with self._pending_lock:
@@ -671,16 +694,31 @@ class Dongle:
                 return
         log.debug("skipped a line of %d characters that is not this reply", len(line))
 
-    def _on_frame(self, chan: int, sample_rate: int, channels: int, payload: bytes) -> None:
-        if chan not in (CHAN_A2DP_RX, CHAN_HFP_RX) or not payload:
-            return
+    def _on_event(self, event: str) -> None:
+        key, _, value = event.partition("=")
+        state = value.split(" ")[0]
         with self._audio_lock:
             stream = self._audio_stream
             if stream is None:
                 return
-            clips = stream.media.feed(payload) if chan == CHAN_A2DP_RX else [AudioClip(payload, sample_rate, channels)]
+            if key == "rx_drop" and state.isdigit():
+                stream.board_dropped = max(0, int(state) - stream.board_base)
+            elif key in SOUND_LINKS and stream.events:
+                _push_audio_chunk(stream, LinkEvent(SOUND_LINKS[key], state, time.monotonic()))
+
+    def _on_frame(self, chan: int, sample_rate: int, channels: int, payload: bytes) -> None:
+        if chan not in (CHAN_A2DP_RX, CHAN_HFP_RX) or not payload:
+            return
+        at = time.monotonic()
+        with self._audio_lock:
+            stream = self._audio_stream
+            if stream is None:
+                return
+            media = chan == CHAN_A2DP_RX
+            clips = stream.media.feed(payload) if media else [AudioClip(payload, sample_rate, channels)]
             for clip in clips:
-                _push_audio_chunk(stream, clip)
+                dropped = stream.dropped + stream.board_dropped
+                _push_audio_chunk(stream, replace(clip, channel="media" if media else "call", at=at, dropped=dropped))
 
     def _end_audio_stream(self) -> None:
         with self._audio_lock:
@@ -715,7 +753,7 @@ class Dongle:
         self._end_audio_stream()
 
 
-def _push_audio_chunk(stream: _AudioStream, clip: AudioClip) -> None:
+def _push_audio_chunk(stream: _AudioStream, clip: AudioClip | LinkEvent) -> None:
     if stream.queue.full():
         with suppress(queue.Empty):
             stream.queue.get_nowait()
@@ -726,14 +764,18 @@ def _push_audio_chunk(stream: _AudioStream, clip: AudioClip) -> None:
         stream.queue.put_nowait(clip)
 
 
-def _rx_drop_count(status: dict[str, str]) -> int:
+def _drop_count(status: dict[str, str], key: str) -> int:
     try:
-        return int(status.get("rx_drop", "0"))
+        return int(status.get(key, "0"))
     except ValueError:
         return 0
 
 
-def _queue_iter(audio_q: queue.Queue[AudioClip | object]) -> Iterator[AudioClip]:
+def _rx_drop_count(status: dict[str, str]) -> int:
+    return _drop_count(status, "rx_drop")
+
+
+def _queue_iter(audio_q: queue.Queue[AudioClip | LinkEvent | object]) -> Iterator[AudioClip | LinkEvent]:
     while True:
         item = audio_q.get()
         if item is _STREAM_EOF:

@@ -143,6 +143,15 @@ class StreamDemux:
 
 
 @dataclass(frozen=True)
+class LinkEvent:
+    """A change of the host's ``media`` or ``call`` sound link, at a ``time.monotonic`` moment."""
+
+    link: str
+    state: str
+    at: float
+
+
+@dataclass(frozen=True)
 class AudioClip:
     """Signed 16-bit little-endian PCM audio captured from or ready to send to the phone."""
 
@@ -150,6 +159,8 @@ class AudioClip:
     sample_rate: int
     channels: int = 1
     dropped: int = 0
+    channel: str = ""
+    at: float = 0.0
 
     def __post_init__(self) -> None:
         if self.sample_rate <= 0:
