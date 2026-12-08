@@ -1,6 +1,6 @@
 # Open fault: the board stays on a host that it dropped
 
-Status: **open**. The cause is not known. This record holds everything that is known, so that the work can continue later without a new investigation.
+Status: **open**. The cause is not known. This record holds everything that is known, so that the work can continue later without a new investigation. A guard that restarts the board out of the stuck state is written (see "The guard"). It is built, not flashed, and not proven on a board.
 
 Found on firmware 0.2.2 (ESP-IDF v5.5.6, original ESP32, Bluedroid, dual mode).
 
@@ -17,6 +17,8 @@ Found on firmware 0.2.2 (ESP-IDF v5.5.6, original ESP32, Bluedroid, dual mode).
 ## How to get out of it today
 
 Restart the board. No command on the serial link recovers it.
+
+Firmware with the guard restarts by itself, comes back on the host that the client chose, and `Dongle.use` waits through the restart.
 
 To make the fault less likely, select the host at the start of a session and do not change it after some idle minutes.
 
@@ -86,14 +88,49 @@ In the order of the best value for the time:
 4. **Android as the idle host.** Only one run was made. Three or more runs show whether the fault needs an iPhone.
 5. **A newer ESP-IDF.** The controller is a binary from Espressif. Search the ESP-IDF issue list for a lost Disconnection Complete in dual mode before any long work.
 
-## A guard that helps in each case
+## The guard
 
-Whatever the cause, the firmware can stop the state from lasting. It is not written yet.
+Whatever the cause, the firmware stops the state from lasting. Code: `watch_drop` and `drop_stuck` in `firmware/main/bt_hid.c`. Client: `Dongle._recover_restart` in `src/airhand/_dongle.py`.
 
-- When `use`, `unpair` or `forget` asks for a drop, start a timer of about 5 s.
-- The disconnect event stops the timer.
-- If the timer runs out, the board reports `evt stuck` and recovers. The only recovery that is sure is a restart of the board (`esp_restart`), with the chosen host stored first so that the board comes back to the right phone. A lighter recovery (a second disconnect call, or a restart of only the controller) needs a bench test first, because `L2CA_BleDisconnect` does nothing for a link that is already in `LST_DISCONNECTING`.
-- The client turns `evt stuck` into one clear error, and after the restart it can try the `use` command again.
+### What it does
+
+1. Before the board asks the controller to drop the connected host (`use`, `pair`, `forget`, `unpair`), it starts a timer.
+2. The disconnect event of that link stops the guard.
+3. When the timer ends first, the board sends `evt stuck restart=yes`, keeps the chosen host and the pairing state in RTC memory, waits until the UART has sent the event, and restarts (`esp_restart`).
+4. At boot the board reads the note (only after a software restart, and only with its magic number), chooses the same host again and gives `boot=guard` in `status`.
+5. The client sees the event, waits until the board answers again, sets the mode again (the board forgot it), and goes on. `use()` then waits for the chosen host as before.
+6. `Dongle.restarts` counts the guard restarts. When the chosen host does not connect after a restart, `use()` raises `HostUnavailable` with the reason `restarted`. When the board sends `evt stuck restart=no`, `use()` raises `HostUnavailable` with the reason `stuck` at once: only a restart by a person ends that state.
+
+### How it can go wrong, and what stops it
+
+| Risk | What stops it |
+| --- | --- |
+| It fires on a drop that is slow but healthy. | A controller ends a drop by the link's supervision timeout at the latest, because a host that does not answer lets that timer run out. The guard waits for that timeout plus 3 s, and at least 5 s. The board reads the timeout from the connect event and from each parameter update. With no value it takes 32 s, the largest timeout LE allows. |
+| A late timer acts on a new link. | The disconnect event clears the drop that the timer watches, and the timer acts only while that drop is set. A new link that gets the same connection id is not touched. |
+| It loops: restart, stuck, restart. | Only a drop that the client asked for starts the timer. Boot asks for no drop, and the drop of a host that the board turns away (the reject path in `ble_gatts_cb`) has no guard, so a host that connects again and again cannot make the board restart. A stuck drop within 60 s after a guard restart gives `evt stuck restart=no` and no restart: the known fault needs minutes on one host, so a second stuck drop that soon is a different fault, and a restart would not help. |
+| The host does not see what happened. | `evt stuck` goes out before the restart (the UART is flushed first), and `status` gives `boot=guard` after it. A client that missed the event can still read `boot`. |
+| The restart loses state. | The board forgets the mode, `audio rx`, the microphone ring and the results of earlier requests. The client sets the mode again. An open audio stream ends with `BoardRestarted`, and a request in progress raises `BoardRestarted` and is not sent again. |
+| Bond changes of `forget` and `unpair` are lost. | The stack writes them to flash in the moment after the command, and the guard waits at least 5 s. |
+
+### Is a restart the right recovery?
+
+A restart also drops the Classic sound links, and after a restart those come back late, or the phone does not hear the board for some time (see [audio-after-restart.md](audio-after-restart.md)). Thus the question is whether the guard trades a stuck keyboard for a deaf headset.
+
+The guard is kept, for these reasons:
+
+1. The guard fires only during a host switch, a pairing, or a `forget` or `unpair` of the connected host. In each case the board drops the sound links of the old host anyway (`bt_audio_set_chosen`, `bt_audio_forget`, `bt_audio_unpair`). The restart takes nothing that the command did not already take.
+2. The new host must open its sound links from the start in both cases. The restart adds only the restart itself (about 2 s) before the keyboard link of the new host.
+3. In the measured runs, the slow sound links came after a restart of a board that the phone held at the time. The phone held old links that the restart cut. During a host switch the new host held no link to the board, so it has no old link to let go. Whether the deaf voice channel also comes to a phone that held no link is not known. Step 3 of the test run for the guard tests it.
+4. Without the guard the board stays stuck until a person restarts it. That is also a restart, after a longer time, and it needs a person.
+
+The other recoveries are not proven either: a second disconnect call does nothing on a link that is already in `LST_DISCONNECTING`, and a restart of only the controller needs the whole stack to stop and start, which is more code and is not tested. If a bench test shows that the controller alone can recover, that can replace the restart.
+
+### The test run for the guard
+
+1. Flash the firmware. Read `status`: `boot=power`.
+2. Make the run in "The test run" below. Pass: `use` of the Android phone returns within 40 s, the client log has a warning that the board restarted, `status` gives `boot=guard`, and the next key command works.
+3. Right after step 2, run one assistant session on the new host, as in step 4 of the test run in [audio-after-restart.md](audio-after-restart.md). Pass: the assistant answers. Fail: the restart left the new host with a deaf voice channel; then weigh the restart again.
+4. Ten host switches on links that are seconds old. Pass: each works, and `uptime_s` grows across all ten (no restart).
 
 ## How to get the stack log
 

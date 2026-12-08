@@ -36,6 +36,8 @@ TEXT_CHUNK = 64
 WHEEL_STEP_S = 0.015
 HOST_WAIT_S = 10.0
 PORT_WAIT_S = 10.0
+RESTART_WAIT_S = 10.0
+GUARD_QUIET_S = 60
 POLL_S = 0.1
 AUDIO_QUEUE_MAX = 512
 TX_CHUNK_SAMPLES = 240  # 15 ms @ 16 kHz (480 bytes), 30 ms @ 8 kHz
@@ -111,6 +113,10 @@ class AirhandError(Exception):
 
 class DongleLost(AirhandError):
     """The dongle is not plugged in, cannot be opened, or stopped answering; a command may or may not have run."""
+
+
+class BoardRestarted(AirhandError):
+    """The board restarted itself because a host did not leave; the command in progress or the audio stream ended."""
 
 
 class HostUnavailable(AirhandError):
@@ -220,6 +226,9 @@ class Dongle:
         self._audio_lock = threading.Lock()
         self._audio_stream: _AudioStream | None = None
         self._touch = touch
+        self._restarting = threading.Event()
+        self._stuck = threading.Event()
+        self.restarts = 0
         self.identity = self._connect(wait_s=0)
 
     def __enter__(self) -> Dongle:
@@ -293,23 +302,41 @@ class Dongle:
         ]
 
     def use(self, host: str | None, wait_s: float = 20.0) -> Host | None:
-        """Let only ``host`` (an address or a name) connect, and wait until it has; ``None`` lets any paired host in."""
+        """Let only ``host`` (an address or a name) connect, and wait until it has; ``None`` lets any paired host in.
+
+        When the old host does not leave, the board restarts itself; ``use`` waits through the restart, and
+        ``restarts`` counts it.
+        """
         if host is None:
             with self._lock:
                 self._host_request("use", "any")
             return None
         target = find_host(self.hosts(), host)
+        restarts = self.restarts
+        self._stuck.clear()
         with self._lock:
             self._host_request("use", target.address)
         deadline = time.monotonic() + wait_s
+        name = target.name or target.address
         while time.monotonic() < deadline:
-            linked = int(self.status().get("sec", "0")) >= 2
-            if linked and any(h.connected and h.address == target.address for h in self.hosts()):
-                return target
+            if self._stuck.is_set():
+                raise HostUnavailable(
+                    f"The board could not drop the old host, so {name} cannot connect: unplug the board and plug it in",
+                    "stuck",
+                )
+            with suppress(BoardRestarted):
+                linked = int(self.status().get("sec", "0")) >= 2
+                if linked and any(h.connected and h.address == target.address for h in self.hosts()):
+                    return target
             time.sleep(POLL_S)
+        if self.restarts != restarts:
+            raise HostUnavailable(
+                f"{name} did not connect within {wait_s:g} s after the board restarted, because the old host did not "
+                "leave: turn on its Bluetooth and keep it in range",
+                "restarted",
+            )
         raise HostUnavailable(
-            f"{target.name or target.address} did not connect within {wait_s:g} s: "
-            "turn on its Bluetooth and keep it in range",
+            f"{name} did not connect within {wait_s:g} s: turn on its Bluetooth and keep it in range",
             "not connected",
         )
 
@@ -320,9 +347,10 @@ class Dongle:
             self._host_request("use", "new")
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
-            new = next((h for h in self.hosts() if h.connected and h.address not in known), None)
-            if new and int(self.status().get("sec", "0")) >= 2:
-                return new
+            with suppress(BoardRestarted):
+                new = next((h for h in self.hosts() if h.connected and h.address not in known), None)
+                if new and int(self.status().get("sec", "0")) >= 2:
+                    return new
             time.sleep(POLL_S)
         raise HostUnavailable(
             f"No new host paired within {wait_s:g} s: select airhand HID in its Bluetooth settings",
@@ -544,6 +572,8 @@ class Dongle:
         if self._link is None or self._rx_error is not None:
             self._drop_link()
             self.identity = self._connect(wait_s=PORT_WAIT_S)
+        if self._restarting.is_set():
+            self._recover_restart()
         try:
             reply = self._exchange(words, wait_s, recover=True)
         except OSError:
@@ -551,10 +581,34 @@ class Dongle:
             self.identity = self._connect(wait_s=PORT_WAIT_S)
             with self._lost_during(words[0]):
                 reply = self._exchange(words, wait_s, recover=True)
+        if reply is None and self._restarting.is_set():
+            self._recover_restart()
+            raise BoardRestarted(f"The board restarted during '{words[0]}'; it was not resent")
         if reply is None:
             self._drop_link()
             raise DongleLost(f"The dongle stopped answering during '{words[0]}'; it was not resent")
         return reply
+
+    def _recover_restart(self) -> None:
+        deadline = time.monotonic() + RESTART_WAIT_S
+        with self._lost_during("restart"):
+            while not self._back_from_restart():
+                if time.monotonic() > deadline:
+                    self._drop_link()
+                    raise DongleLost(f"The board did not answer within {RESTART_WAIT_S:g} s after it restarted")
+                time.sleep(POLL_S)
+            self._restarting.clear()
+            self.restarts += 1
+            log.warning("The board restarted, because a host did not leave; the mode is set again")
+            self._set_mode(self.identity, self._link.port)
+
+    def _back_from_restart(self) -> bool:
+        reply = self._exchange(("status",), REPLY_WAIT_S)
+        if reply is None:
+            return False
+        # The old start can still answer before it restarts; it is never a guard start younger than the quiet time.
+        fields = _fields(reply[1])
+        return fields.get("boot") == "guard" and int(fields.get("uptime_s", GUARD_QUIET_S)) < GUARD_QUIET_S
 
     @contextmanager
     def _lost_during(self, command: str) -> Iterator[None]:
@@ -589,6 +643,7 @@ class Dongle:
         self._link = _open_serial(port)
         self._link.reset_input_buffer()
         self._rx_error = None
+        self._restarting.clear()
         self._stop_rx.clear()
         self._reader = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader.start()
@@ -617,7 +672,7 @@ class Dongle:
     def _exchange(self, words: tuple[str, ...], wait_s: float, *, recover: bool = False) -> tuple[str, str] | None:
         request_id = self._send(words)
         reply = self._wait_reply(request_id, wait_s)
-        if reply is None and recover:
+        if reply is None and recover and not self._restarting.is_set():
             recovery_id = self._send(("result", str(request_id)))
             reply = self._wait_reply(recovery_id, REPLY_WAIT_S)
         return reply
@@ -695,6 +750,9 @@ class Dongle:
         log.debug("skipped a line of %d characters that is not this reply", len(line))
 
     def _on_event(self, event: str) -> None:
+        if event.startswith("stuck "):
+            self._on_stuck(restart=event == "stuck restart=yes")
+            return
         key, _, value = event.partition("=")
         state = value.split(" ")[0]
         with self._audio_lock:
@@ -705,6 +763,15 @@ class Dongle:
                 stream.board_dropped = max(0, int(state) - stream.board_base)
             elif key in SOUND_LINKS and stream.events:
                 _push_audio_chunk(stream, LinkEvent(SOUND_LINKS[key], state, time.monotonic()))
+
+    def _on_stuck(self, *, restart: bool) -> None:
+        if not restart:
+            log.warning("The board could not drop a host and did not restart: unplug it and plug it in")
+            self._stuck.set()
+            return
+        self._restarting.set()
+        self._wake_all_pending()
+        self._end_audio_stream(BoardRestarted("The board restarted, because a host did not leave"))
 
     def _on_frame(self, chan: int, sample_rate: int, channels: int, payload: bytes) -> None:
         if chan not in (CHAN_A2DP_RX, CHAN_HFP_RX) or not payload:
@@ -720,7 +787,7 @@ class Dongle:
                 dropped = stream.dropped + stream.board_dropped
                 _push_audio_chunk(stream, replace(clip, channel="media" if media else "call", at=at, dropped=dropped))
 
-    def _end_audio_stream(self) -> None:
+    def _end_audio_stream(self, end: object = _STREAM_EOF) -> None:
         with self._audio_lock:
             stream = self._audio_stream
             if stream is None:
@@ -729,7 +796,7 @@ class Dongle:
                 with suppress(queue.Empty):
                     stream.queue.get_nowait()
             with suppress(queue.Full):
-                stream.queue.put_nowait(_STREAM_EOF)
+                stream.queue.put_nowait(end)
 
     def _wake_all_pending(self) -> None:
         with self._pending_lock:
@@ -780,6 +847,8 @@ def _queue_iter(audio_q: queue.Queue[AudioClip | LinkEvent | object]) -> Iterato
         item = audio_q.get()
         if item is _STREAM_EOF:
             raise DongleLost("The dongle link dropped while streaming audio")
+        if isinstance(item, AirhandError):
+            raise item
         yield item  # type: ignore[misc]
 
 
@@ -794,6 +863,8 @@ def _collect_audio(audio_q: queue.Queue[AudioClip | object], seconds: float, wai
             continue
         if chunk is _STREAM_EOF:
             raise DongleLost("The dongle link dropped while recording audio")
+        if isinstance(chunk, AirhandError):
+            raise chunk
         assert isinstance(chunk, AudioClip)
         if not started:
             rate, channels, started = chunk.sample_rate, chunk.channels, True
