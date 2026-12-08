@@ -23,6 +23,7 @@ static int master_fd = -1;
 static int chosen = -1;
 static enum proto_audio_src rx_src = AUDIO_SRC_OFF;
 static bool sco_active;
+static const char *call_state = "idle";
 
 static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t q_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -118,10 +119,10 @@ static void audio_status(char *out, size_t len)
 	const char *peer = h.connected >= 0 ? h.list[h.connected].addr : "none";
 
 	snprintf(out, len,
-		 "a2dp=%s a2dp_rate=44100 a2dp_ch=2 hfp=%s hfp_rate=16000 rx=%s tx_ms=0 rx_drop=0 tx_drop=0 peer=%s",
+		 "a2dp=%s a2dp_rate=44100 a2dp_ch=2 hfp=%s hfp_rate=16000 rx=%s tx_ms=0 rx_drop=0 tx_drop=0 peer=%s call=%s",
 		 host_connected ? "connected" : "idle",
 		 !host_connected ? "idle" : (sco_active ? "audio" : "connected"),
-		 rx_src_name(rx_src), peer);
+		 rx_src_name(rx_src), peer, call_state);
 }
 
 static int audio_rx(enum proto_audio_src src)
@@ -136,6 +137,32 @@ static int audio_sco(bool on)
 		return -ENOTCONN;
 	}
 	sco_active = on;
+	return 0;
+}
+
+static int call(enum proto_call cmd, const char *arg)
+{
+	(void)arg;
+	if (!host_connected) {
+		return -ENOTCONN;
+	}
+	switch (cmd) {
+	case CALL_ASSISTANT_ON:
+	case CALL_ASSISTANT_OFF:
+		sco_active = cmd == CALL_ASSISTANT_ON;
+		break;
+	case CALL_DIAL:
+		call_state = "outgoing";
+		break;
+	case CALL_ANSWER:
+		call_state = "active";
+		break;
+	case CALL_END:
+		call_state = "idle";
+		break;
+	case CALL_TONES:
+		break;
+	}
 	return 0;
 }
 
@@ -160,6 +187,7 @@ static const struct proto_ops ops = {
 	.audio_rx = audio_rx,
 	.audio_sco = audio_sco,
 	.audio_tx_clear = audio_tx_clear,
+	.call = call,
 };
 
 static void *cmd_worker(void *arg)

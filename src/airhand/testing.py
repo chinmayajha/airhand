@@ -55,6 +55,7 @@ class FakeDongle:
         self.rx_source = "off"
         self.rx_drops = 0
         self.tx_drops = 0
+        self.call_state = "idle"
         self.tx_audio = bytearray()
         self.commands: list[tuple[str, ...]] = []
         self._replies: dict[str, str] = {}
@@ -143,12 +144,20 @@ class FakeDongle:
             "host": self._host_reply,
             "use": self._host_reply,
             "audio": lambda w: self._audio_reply(w[1:]),
+            "call": lambda w: self._call_reply(w[1:]),
             "reset": lambda w: self._reset_reply(),
         }
         handler = handlers.get(command)
         if handler is not None:
             return handler(words)
         return self._report_reply(words) if command in REPORT_VERBS else "ok"
+
+    def _call_reply(self, args: tuple[str, ...]) -> str:
+        if self.hfp_state == "idle":
+            return "err not connected"
+        after = {"dial": "outgoing", "answer": "active", "end": "idle"}
+        self.call_state = after.get(args[0], self.call_state)
+        return "ok"
 
     def _status_reply(self) -> str:
         sec = 2 if self.host_connected and not self.unencrypted_replies else 0
@@ -191,7 +200,7 @@ class FakeDongle:
             return (
                 f"ok a2dp={self.a2dp_state} a2dp_rate={self.a2dp_rate} a2dp_ch=2 "
                 f"hfp={self.hfp_state} hfp_rate={self.hfp_rate} rx={self.rx_source} "
-                f"tx_ms=0 rx_drop={self.rx_drops} tx_drop={self.tx_drops} peer={peer}"
+                f"tx_ms=0 rx_drop={self.rx_drops} tx_drop={self.tx_drops} peer={peer} call={self.call_state}"
             )
         routes = {"rx": self._audio_rx_reply, "sco": self._audio_sco_reply, "tx": self._audio_tx_reply}
         handler = routes.get(sub)

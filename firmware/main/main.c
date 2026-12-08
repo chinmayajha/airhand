@@ -146,6 +146,7 @@ void app_main(void)
 		.audio_rx       = bt_audio_rx,
 		.audio_sco      = bt_audio_sco,
 		.audio_tx_clear = bt_audio_tx_clear,
+		.call           = bt_audio_call,
 	};
 
 	/* Start the serial link before BT init so version and status answer even if BT hangs or fails. */
