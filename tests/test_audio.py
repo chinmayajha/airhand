@@ -133,6 +133,19 @@ def test_record_skips_a_false_media_frame_start(plugged):
     assert max(abs(a - b) for a, b in zip(_samples(clip.pcm), _samples(MEDIA.pcm), strict=True)) <= 4
 
 
+def test_a_call_audio_frame_with_half_a_sample_is_skipped_and_the_link_stays_up(plugged):
+    fake = plugged(hfp_state="audio")
+    pcm = _sine_pcm(440.0, 16000, 0.02, channels=1)
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="hfp") as chunks:
+        fake.inject_audio(b"\x01\x02\x03", sample_rate=16000, channels=1, source="hfp")
+        fake.inject_audio(pcm, sample_rate=16000, channels=1, source="hfp")
+        got = bytearray()
+        while len(got) < len(pcm):
+            got.extend(next(chunks).pcm)
+        assert dongle.status()["conn"] == "yes"
+    assert bytes(got) == pcm
+
+
 def test_record_returns_empty_clip_when_phone_is_silent(plugged):
     fake = plugged(a2dp_state="connected", hfp_state="connected")
     with Dongle(port=fake.port) as dongle:

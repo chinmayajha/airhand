@@ -46,6 +46,7 @@ TX_PREBUFFER_S = 0.09
 AUDIO_SOURCES = frozenset({"auto", "a2dp", "hfp"})
 _STREAM_EOF = object()
 SOUND_LINKS = {"a2dp": "media", "hfp": "call"}
+RX_CHANS = frozenset({CHAN_A2DP_RX, CHAN_HFP_RX})
 # A host that reconnects encrypts the link a moment later.
 HOST_COMING_UP = frozenset({"not connected", "not secure"})
 
@@ -741,23 +742,29 @@ class Dongle:
             self._pending.pop(key, None)
 
     def _reader_loop(self) -> None:
-        demux = StreamDemux(on_line=self._on_line, on_frame=self._on_frame)
+        demux = StreamDemux(on_line=self._on_line, on_frame=self._on_frame, channels=RX_CHANS)
         try:
             while not self._stop_rx.is_set():
                 link = self._link
                 if link is None:
                     return
                 try:
-                    chunk = link.read(link.in_waiting or 1)
+                    demux.feed(link.read(link.in_waiting or 1))
                 except OSError as exc:
-                    if not self._stop_rx.is_set():
-                        self._rx_error = exc
-                        self._wake_all_pending()
+                    self._fail_reader(exc)
                     return
-                if chunk:
-                    demux.feed(chunk)
+                except Exception as exc:
+                    # A dead reader would leave each request to wait out its timeout.
+                    log.exception("The reader stopped on bytes from the dongle")
+                    self._fail_reader(OSError(f"bad bytes from the dongle: {exc}"))
+                    return
         finally:
             self._end_audio_stream()
+
+    def _fail_reader(self, exc: OSError) -> None:
+        if not self._stop_rx.is_set():
+            self._rx_error = exc
+            self._wake_all_pending()
 
     def _on_line(self, line: str) -> None:
         reply_id, _, rest = line.partition(" ")
@@ -800,7 +807,7 @@ class Dongle:
         self._end_audio_stream(BoardRestarted("The board restarted, because a host did not leave"))
 
     def _on_frame(self, chan: int, sample_rate: int, channels: int, payload: bytes) -> None:
-        if chan not in (CHAN_A2DP_RX, CHAN_HFP_RX) or not payload:
+        if not payload:
             return
         at = time.monotonic()
         with self._audio_lock:

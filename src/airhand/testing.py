@@ -131,7 +131,7 @@ class FakeDongle:
                 os.write(self._master, data)
 
     def _serve(self) -> None:
-        demux = StreamDemux(on_line=self._answer, on_frame=self._on_frame)
+        demux = StreamDemux(on_line=self._answer, on_frame=self._on_frame, channels=frozenset({CHAN_HFP_TX}))
         while not self._stop.is_set():
             if not select.select([self._master], [], [], 0.05)[0]:
                 continue
@@ -139,9 +139,8 @@ class FakeDongle:
             if chunk:
                 demux.feed(chunk)
 
-    def _on_frame(self, chan: int, _sample_rate: int, _channels: int, payload: bytes) -> None:
-        if chan == CHAN_HFP_TX:
-            self.tx_audio.extend(payload)
+    def _on_frame(self, _chan: int, _sample_rate: int, _channels: int, payload: bytes) -> None:
+        self.tx_audio.extend(payload)
 
     def _answer(self, line: str) -> None:
         if self.echo:
