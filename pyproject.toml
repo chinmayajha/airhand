@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "airhand"
-version = "0.2.1"
+version = "0.2.2"
 description = "Drive any phone or device from Python over Bluetooth HID + audio (A2DP/HFP) via an ESP32."
 readme = "README.md"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ classifiers = [
   "Topic :: Software Development :: Testing",
   "Topic :: System :: Hardware",
 ]
-dependencies = ["pyserial>=3.5", "esptool>=5.0"]
+dependencies = ["pyserial>=3.5", "esptool>=5.0", "numpy>=1.26"]
 
 [project.scripts]
 airhand = "airhand._cli:main"

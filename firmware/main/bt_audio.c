@@ -304,6 +304,27 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 			}
 		}
 		break;
+	case ESP_A2D_PROF_STATE_EVT:
+		if (param->a2d_prof_stat.init_state == ESP_A2D_INIT_SUCCESS) {
+			/* The host decodes 8 subbands only, which is what phones send. */
+			esp_a2d_mcc_t sbc = {
+				.type = ESP_A2D_MCT_SBC,
+				.cie.sbc_info = {
+					.samp_freq = ESP_A2D_SBC_CIE_SF_44K | ESP_A2D_SBC_CIE_SF_48K,
+					.ch_mode = ESP_A2D_SBC_CIE_CH_MODE_MONO | ESP_A2D_SBC_CIE_CH_MODE_DUAL_CHANNEL |
+						   ESP_A2D_SBC_CIE_CH_MODE_STEREO | ESP_A2D_SBC_CIE_CH_MODE_JOINT_STEREO,
+					.block_len = ESP_A2D_SBC_CIE_BLOCK_LEN_4 | ESP_A2D_SBC_CIE_BLOCK_LEN_8 |
+						     ESP_A2D_SBC_CIE_BLOCK_LEN_12 | ESP_A2D_SBC_CIE_BLOCK_LEN_16,
+					.num_subbands = ESP_A2D_SBC_CIE_NUM_SUBBANDS_8,
+					.alloc_mthd = ESP_A2D_SBC_CIE_ALLOC_MTHD_SNR | ESP_A2D_SBC_CIE_ALLOC_MTHD_LOUDNESS,
+					.min_bitpool = 2,
+					.max_bitpool = 53,
+				},
+			};
+
+			esp_a2d_sink_register_stream_endpoint(0, &sbc);
+		}
+		break;
 	case ESP_A2D_AUDIO_CFG_EVT:
 		if (param->audio_cfg.mcc.type == ESP_A2D_MCT_SBC) {
 			parse_sbc_cfg(&param->audio_cfg.mcc.cie.sbc_info);
@@ -314,42 +335,15 @@ static void a2dp_cb(esp_a2d_cb_event_t event, esp_a2d_cb_param_t *param)
 	}
 }
 
-static void a2dp_data_cb(const uint8_t *data, uint32_t len)
+static void a2dp_data_cb(esp_a2d_conn_hdl_t conn, esp_a2d_audio_buff_t *buf)
 {
 	enum proto_audio_src src = rx_src;
 
-	if (src == AUDIO_SRC_OFF || src == AUDIO_SRC_HFP) {
-		return;
+	(void)conn;
+	if (src == AUDIO_SRC_A2DP || (src == AUDIO_SRC_AUTO && hfp_state != HFP_AUDIO)) {
+		enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(a2dp_rate, a2dp_ch == 2), buf->data, buf->data_len);
 	}
-	if (src == AUDIO_SRC_AUTO && hfp_state == HFP_AUDIO) {
-		return;
-	}
-	uint32_t rate = a2dp_rate;
-	uint8_t ch = a2dp_ch;
-
-	if (ch == 2) {
-		/* Always downmix stereo 44.1/48 kHz -> mono 22.05/24 kHz to stay well below 921600 baud. */
-		size_t stereo_frames = len / 4u;
-		int16_t mono[RX_CHUNK_MAX / 2u];
-		size_t pos = 0;
-
-		while (pos < stereo_frames) {
-			size_t batch = stereo_frames - pos;
-
-			if (batch > RX_CHUNK_MAX) {
-				batch = RX_CHUNK_MAX;
-			}
-			size_t out_n = audio_downmix_2x((const int16_t *)(data + pos * 4u), batch, mono);
-
-			if (out_n > 0) {
-				enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate / 2u, false),
-					   (const uint8_t *)mono, out_n * 2u);
-			}
-			pos += batch;
-		}
-		return;
-	}
-	enqueue_rx(FRAME_CHAN_A2DP_RX, frame_meta(rate, false), data, len);
+	esp_a2d_audio_buff_free(buf);
 }
 
 static void hf_incoming_cb(const uint8_t *buf, uint32_t len)
@@ -496,7 +490,7 @@ int bt_audio_init(void)
 	esp_avrc_tg_register_callback(avrc_tg_cb);
 
 	esp_a2d_register_callback(a2dp_cb);
-	esp_a2d_sink_register_data_callback(a2dp_data_cb);
+	esp_a2d_sink_register_audio_data_callback(a2dp_data_cb);
 	esp_err_t err = esp_a2d_sink_init();
 
 	if (err != ESP_OK) {

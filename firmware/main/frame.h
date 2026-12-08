@@ -22,9 +22,9 @@
 #define FRAME_MAX_PAYLOAD 1024u
 
 enum frame_chan {
-	FRAME_CHAN_A2DP_RX = 1,
 	FRAME_CHAN_HFP_RX  = 2,
 	FRAME_CHAN_HFP_TX  = 3,
+	FRAME_CHAN_A2DP_RX = 4, /* SBC frames as the phone sent them; 1 was decoded PCM up to 0.2.1 */
 };
 
 #define FRAME_META_RATE_MASK 0x0Fu
@@ -39,9 +39,6 @@ uint8_t frame_meta(uint32_t hz, bool stereo);
 
 /* Encodes one frame into out (needs len + FRAME_OVERHEAD bytes). Returns encoded length, or 0 on error. */
 size_t frame_encode(uint8_t *out, size_t out_cap, uint8_t chan, uint8_t meta, const uint8_t *payload, uint16_t len);
-
-/* Downmixes stereo 16-bit PCM to mono and decimates 2:1 (averages 2 stereo frames per output sample). */
-size_t audio_downmix_2x(const int16_t *in_stereo, size_t stereo_frames, int16_t *out_mono);
 
 typedef void (*frame_line_cb)(const char *line, void *ctx);
 typedef void (*frame_audio_cb)(uint8_t chan, uint8_t meta, const uint8_t *payload, uint16_t len, void *ctx);
