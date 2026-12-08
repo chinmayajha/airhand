@@ -41,7 +41,7 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `mode` | `[touch\|pointer]` | Sets how `tap`, `hold`, `swipe` and `move` reach the host (`pointer` for iOS, `touch` for Android). With no argument, replies the current mode. |
 | `reset` | | Releases every key/button, stops RX audio streaming, and clears the TX audio buffer. Send before closing. |
 | `result` | `<id>` | Resends the reply to an earlier request (last 8 kept). |
-| `status` | | Replies `ok conn=yes\|no sec=<level> interval_ms=<n> hid_init=<err> uptime_s=<n> boot=<cause>`. `boot` is why the board last started: `power` (power on, or the `EN` reset line, which the ESP32 cannot tell apart), `guard` (the board restarted after a stuck drop, see `evt stuck`), `software`, `crash`, `brownout` or `other`. |
+| `status` | | Replies `ok conn=yes\|no sec=<level> interval_ms=<n> hid_init=<err> uptime_s=<n> boot=<cause> bt=starting\|on\|failed`. `boot` is why the board last started: `power` (power on, or the `EN` reset line, which the ESP32 cannot tell apart), `guard` (the board restarted after a stuck drop, see `evt stuck`), `software`, `crash`, `brownout` or `other`. `bt` is `starting` until Bluetooth is up, then `on`, or `failed`; while it is `starting`, `hosts` lists no host. Firmware before this field sends no `bt`. |
 | `hosts` | | Replies `ok count=<n> use=<addr\|any> conn=<addr\|none>`. |
 | `host` | `<index>` | Replies `ok addr=<addr> name=<name>`. |
 | `use` | `<addr\|any>` | Restricts BLE HID and Classic audio connections to one paired host, or `any`. |

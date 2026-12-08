@@ -708,11 +708,12 @@ void bt_hid_status(char *out, size_t len)
 	unsigned int sec = peer_secure ? 2u : 0u;
 	uint16_t itvl = interval_units;
 	int init_err = hid_init_err;
+	const char *bt = bt_started ? "on" : init_err ? "failed" : "starting";
 	xSemaphoreGive(state_lock);
 
-	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u boot=%s",
+	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u boot=%s bt=%s",
 		 conn ? "yes" : "no", sec, (unsigned int)(itvl * 125u / 100u),
-		 init_err, (unsigned int)(esp_timer_get_time() / 1000000LL), boot_name());
+		 init_err, (unsigned int)(esp_timer_get_time() / 1000000LL), boot_name(), bt);
 }
 
 void bt_hid_hosts(struct proto_hosts *out)
