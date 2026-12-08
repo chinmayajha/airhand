@@ -231,6 +231,12 @@ def test_play_refuses_when_hfp_is_not_connected(plugged):
         dongle.play(clip)
 
 
+def test_media_sound_from_a_pre_release_of_this_firmware_is_recorded(plugged):
+    fake = plugged(firmware="airhand 0.2.2-rc1", a2dp_state="streaming")
+    with Dongle(port=fake.port) as dongle:
+        assert dongle.record(0.05, source="a2dp", wait_for_audio_s=0.05).pcm == b""
+
+
 def test_media_sound_from_older_firmware_is_refused_with_the_fix(plugged):
     fake = plugged(firmware="airhand 0.2.1", a2dp_state="streaming")
     with Dongle(port=fake.port) as dongle, pytest.raises(WrongFirmware, match="airhand setup"):

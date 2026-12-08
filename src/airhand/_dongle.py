@@ -5,6 +5,7 @@ import itertools
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -436,7 +437,7 @@ class Dongle:
     def _rx_stream(self, source: str, events: bool = False) -> Iterator[tuple[_Receiver, int]]:
         _validate_audio_source(source)
         running = self.identity.split()[1]
-        if source != "hfp" and tuple(map(int, running.split("."))) < MEDIA_FRAMES_SINCE:
+        if source != "hfp" and _version(running) < MEDIA_FRAMES_SINCE:
             raise WrongFirmware(f"Firmware {running} sends media sound in an older form. Run: airhand setup")
         status = self.audio_status()
         start_drops = _rx_drop_count(status)
@@ -1076,6 +1077,12 @@ def _refusal(command: str, reason: str) -> AirhandError:
     if reason.startswith("unsupported"):
         return Unsupported(f"The dongle refused '{command}': {reason}", reason)
     return Refused(f"The dongle refused '{command}': {reason}", reason)
+
+
+def _version(text: str) -> tuple[int, ...]:
+    """The numbers of a version such as ``0.2.2``, ``0.2.2-rc1`` or ``0.2.2-3-gabc1234``."""
+    match = re.match(r"\d+(?:\.\d+)*", text)
+    return tuple(map(int, match.group().split("."))) if match else ()
 
 
 def _checked_identity(reply: tuple[str, str] | None, port: str, series: str | None) -> str:
