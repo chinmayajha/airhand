@@ -44,6 +44,7 @@ class FakeDongle:
         restart_s: float = 0.2,
         guard_after_s: float = 0.05,
         boot_noise: bool = False,
+        bt_start_s: float = 0.5,
     ) -> None:
         self.serial_number = serial_number
         self.host_connected = host_connected
@@ -70,7 +71,9 @@ class FakeDongle:
         self.restart_s = restart_s
         self.guard_after_s = guard_after_s
         self.boot_noise = boot_noise
+        self.bt_start_s = bt_start_s
         self.boot = "power"
+        self.bt = "on"
         self._started = time.monotonic()
         self._stuck_on: str | None = None
         self._down = threading.Event()
@@ -191,7 +194,8 @@ class FakeDongle:
     def _status_reply(self) -> str:
         sec = 2 if self.host_connected and not self.unencrypted_replies else 0
         uptime = int(time.monotonic() - self._started)
-        return f"ok conn={'yes' if self.host_connected else 'no'} sec={sec} uptime_s={uptime} boot={self.boot}"
+        conn = "yes" if self.host_connected else "no"
+        return f"ok conn={conn} sec={sec} uptime_s={uptime} boot={self.boot} bt={self.bt}"
 
     def _reset_reply(self) -> str:
         self.rx_source = "off"
@@ -269,7 +273,8 @@ class FakeDongle:
             address, name = self.hosts[int(words[1])]
             return f"ok addr={address} name={name}"
         connected = self._connected_host(addresses)
-        return f"ok count={len(self.hosts)} use={self.chosen or 'any'} conn={connected or 'none'}"
+        count = len(self.hosts) if self.bt == "on" else 0
+        return f"ok count={count} use={self.chosen or 'any'} conn={connected or 'none'}"
 
     def _connected_host(self, addresses: list[str]) -> str | None:
         if not self.host_connected:
@@ -306,12 +311,18 @@ class FakeDongle:
 
     def _start_after_guard(self) -> None:
         self.boot = "guard"
+        self.bt = "starting"
         self._started = time.monotonic()
         self._stuck_on = None
-        self.host_connected = self.reconnects
+        self.host_connected = False
         self.mode = "pointer"
         self._reset_reply()
         self._down.clear()
+        self._later(self.bt_start_s, self._bluetooth_up)
+
+    def _bluetooth_up(self) -> None:
+        self.bt = "on"
+        self.host_connected = self.reconnects
 
 
 def _parse_words(command: str, rest: list[str]) -> tuple[str, ...]:

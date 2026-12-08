@@ -228,6 +228,7 @@ def test_a_board_restart_ends_an_open_audio_stream_with_its_own_error(plugged):
         switch.start()
         with pytest.raises(BoardRestarted):
             next(chunks)
+        assert len(dongle.hosts()) == len(HOSTS)
         switch.join()
     assert [host.name for host in switched] == ["Tablet"]
 

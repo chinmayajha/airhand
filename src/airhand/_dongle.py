@@ -696,8 +696,10 @@ class Dongle:
         if reply is None:
             return False
         # The old start can still answer before it restarts; it is never a guard start younger than the quiet time.
+        # The board answers before its Bluetooth is up, and until then it lists no hosts.
         fields = _fields(reply[1])
-        return fields.get("boot") == "guard" and int(fields.get("uptime_s", GUARD_QUIET_S)) < GUARD_QUIET_S
+        young = int(fields.get("uptime_s", GUARD_QUIET_S)) < GUARD_QUIET_S
+        return fields.get("boot") == "guard" and young and fields.get("bt", "on") != "starting"
 
     @contextmanager
     def _lost_during(self, command: str) -> Iterator[None]:
