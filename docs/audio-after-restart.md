@@ -2,7 +2,7 @@
 
 Status: **open**. The cause is not known. This record holds everything that is known, so that the work can continue later without a new investigation.
 
-Found on firmware 0.2.2 (ESP-IDF v5.5.6, original ESP32, Bluedroid, dual mode). Two firmware changes that came after the bench runs try to make the fault smaller. They are built, not flashed, and not proven. See "Changes made after the bench runs".
+Found on firmware 0.2.2 (ESP-IDF v5.5.6, original ESP32, Bluedroid, dual mode). Firmware changes that came after the bench runs try to make the fault smaller. They are built, not flashed, and not proven. See "Changes made after the bench runs".
 
 ## What the user sees
 
@@ -89,12 +89,14 @@ What the voice channel send path does not have: state that only a path after boo
 
 ## Changes made after the bench runs
 
-Both are built, not flashed, and not proven.
+All are built, not flashed, and not proven.
 
 | Commit | Change | Which part it is for |
 | --- | --- | --- |
 | 6e42980 | The board pages the phone again for 45 s after the keyboard link encrypts, not four times. A retry waits while a voice channel is open. | "Not at all" (the retries gave up too early), and H1 (no page during a voice channel). |
 | 24f8f25 | The board empties the microphone ring when a voice channel opens. | H5. |
+| 8db310a | The empty of the microphone ring and the stack's reads of it take turns, so an empty that comes during a read removes all old sound. | H5. |
+| 4ced3d7 | The first page after the keyboard link encrypts also waits while a voice channel is open. A change of the chosen host stops the pages to the old host. | H1. |
 
 If H1 is the cause and the phone keeps the media link down, 6e42980 makes the pages run for longer. The wait during a voice channel is there to stop that from making the deaf time longer.
 
