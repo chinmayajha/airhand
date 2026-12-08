@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_bt_defs.h"
 #include "esp_gap_ble_api.h"
 #include "esp_mac.h"
@@ -14,6 +15,7 @@
 #include "esp_hid_common.h"
 #include "esp_hidd.h"
 #include "esp_idf_version.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -119,6 +121,27 @@ static bool has_chosen;
 static bool pairing;
 static uint8_t chosen_bda[6];
 static struct peer_name saved_names[PROTO_HOSTS_MAX];
+
+/* A controller ends a drop by the link's supervision timeout at the latest; the margin covers the events after it. */
+#define LE_TIMEOUT_MAX_MS 32000u
+#define DROP_MARGIN_MS    3000u
+#define DROP_MIN_MS       5000u
+/* The known stuck drop comes after minutes on one host; one this soon after a guard restart gets no second restart. */
+#define GUARD_QUIET_US    (60LL * 1000 * 1000)
+#define GUARD_MAGIC       0x67756172u
+
+static esp_timer_handle_t drop_timer;
+static uint16_t dropping_conn = NO_CONN;
+static uint32_t link_timeout_ms;
+static bool guard_boot;
+
+/* Kept through esp_restart, so that the board comes back on the host that the client chose. */
+static RTC_NOINIT_ATTR struct {
+	uint32_t magic;
+	bool chosen;
+	bool pairing;
+	uint8_t bda[6];
+} guard_note;
 
 static const uint8_t hids_uuid128[16] = {
 	0xfb, 0x34, 0x9b, 0x5f, 0x80, 0x00, 0x00, 0x80,
@@ -280,6 +303,69 @@ static void request_fast_interval(const uint8_t bda[6])
 	esp_ble_gap_update_conn_params(&params);
 }
 
+/* Call with state_lock held, before the board asks the controller to drop the active host. */
+static void watch_drop(void)
+{
+	uint32_t ms = (link_timeout_ms ? link_timeout_ms : LE_TIMEOUT_MAX_MS) + DROP_MARGIN_MS;
+
+	dropping_conn = active_conn;
+	esp_timer_stop(drop_timer);
+	esp_timer_start_once(drop_timer, (uint64_t)(ms < DROP_MIN_MS ? DROP_MIN_MS : ms) * 1000u);
+}
+
+/* The controller never ended the drop, so no host can connect until a restart. */
+static void drop_stuck(void *arg)
+{
+	(void)arg;
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool stuck = dropping_conn != NO_CONN;
+	bool restart = stuck && !(guard_boot && esp_timer_get_time() < GUARD_QUIET_US);
+
+	if (restart) {
+		guard_note.magic = GUARD_MAGIC;
+		guard_note.chosen = has_chosen;
+		guard_note.pairing = pairing;
+		memcpy(guard_note.bda, chosen_bda, 6);
+	}
+	xSemaphoreGive(state_lock);
+	if (!stuck) {
+		return;
+	}
+	uart_say("evt stuck restart=%s", restart ? "yes" : "no");
+	if (restart) {
+		uart_link_flush();
+		esp_restart();
+	}
+}
+
+static void take_guard_note(void)
+{
+	guard_boot = esp_reset_reason() == ESP_RST_SW && guard_note.magic == GUARD_MAGIC;
+	if (guard_boot) {
+		has_chosen = guard_note.chosen;
+		pairing = guard_note.pairing;
+		memcpy(chosen_bda, guard_note.bda, 6);
+	}
+	guard_note.magic = 0;
+}
+
+static const char *boot_name(void)
+{
+	if (guard_boot) {
+		return "guard";
+	}
+	switch (esp_reset_reason()) {
+	case ESP_RST_POWERON:  return "power";
+	case ESP_RST_SW:       return "software";
+	case ESP_RST_PANIC:
+	case ESP_RST_INT_WDT:
+	case ESP_RST_TASK_WDT:
+	case ESP_RST_WDT:      return "crash";
+	case ESP_RST_BROWNOUT: return "brownout";
+	default:               return "other";
+	}
+}
+
 static void choose_paired(const uint8_t bda[6], const uint8_t identity[6])
 {
 	xSemaphoreTake(state_lock, portMAX_DELAY);
@@ -325,6 +411,11 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 		}
 		break;
 	case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
+		if (param->update_conn_params.status == ESP_BT_STATUS_SUCCESS) {
+			xSemaphoreTake(state_lock, portMAX_DELAY);
+			link_timeout_ms = param->update_conn_params.timeout * 10u;
+			xSemaphoreGive(state_lock);
+		}
 		interval_units = param->update_conn_params.conn_int;
 		uart_say("evt params interval_ms=%u.%02u latency=%u timeout_ms=%u",
 			 interval_units * 125u / 100u, interval_units * 125u % 100u,
@@ -392,6 +483,7 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 			peer_connected = true;
 			peer_secure = false;
 			memcpy(peer_bda, param->connect.remote_bda, 6);
+			link_timeout_ms = param->connect.conn_params.timeout * 10u;
 		}
 		xSemaphoreGive(state_lock);
 
@@ -413,6 +505,7 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 
 		if (conn == active_conn) {
 			active_conn = NO_CONN;
+			dropping_conn = NO_CONN;
 			peer_connected = false;
 			peer_secure = false;
 			interval_units = 0;
@@ -456,6 +549,7 @@ void bt_hid_prepare(void)
 {
 	if (!state_lock) {
 		state_lock = xSemaphoreCreateMutex();
+		take_guard_note();
 	}
 	load_names();
 }
@@ -473,8 +567,12 @@ int bt_hid_init(const char *chip_id)
 	hid_cfg.serial_number = chip_id;
 	snprintf(device_name, sizeof(device_name), "airhand HID %s", chip_id + 6);
 
-	esp_err_t err = esp_ble_gap_register_callback(ble_gap_cb);
+	const esp_timer_create_args_t drop_args = {.callback = drop_stuck, .name = "hid_drop"};
+	esp_err_t err = esp_timer_create(&drop_args, &drop_timer);
 
+	if (err == ESP_OK) {
+		err = esp_ble_gap_register_callback(ble_gap_cb);
+	}
 	if (err == ESP_OK) {
 		err = esp_ble_gatts_register_callback(ble_gatts_cb);
 	}
@@ -507,7 +605,16 @@ int bt_hid_init(const char *chip_id)
 	xSemaphoreTake(state_lock, portMAX_DELAY);
 	bt_started = (err == ESP_OK);
 	hid_init_err = (int)err;
+	bool chosen = has_chosen;
+	uint8_t target[6];
+
+	memcpy(target, chosen_bda, 6);
 	xSemaphoreGive(state_lock);
+	uint8_t identity[6];
+
+	if (err == ESP_OK && chosen && peer_identity(target, identity)) {
+		bt_audio_set_chosen(true, identity);
+	}
 	return (int)err;
 }
 
@@ -563,6 +670,9 @@ int bt_hid_unpair(void)
 	memcpy(active, peer_bda, 6);
 	has_chosen = false;
 	pairing = false;
+	if (started && conn) {
+		watch_drop();
+	}
 	memset(saved_names, 0, sizeof(saved_names));
 	save_names();
 	xSemaphoreGive(state_lock);
@@ -600,9 +710,9 @@ void bt_hid_status(char *out, size_t len)
 	int init_err = hid_init_err;
 	xSemaphoreGive(state_lock);
 
-	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u",
+	snprintf(out, len, "conn=%s sec=%u interval_ms=%u hid_init=%d uptime_s=%u boot=%s",
 		 conn ? "yes" : "no", sec, (unsigned int)(itvl * 125u / 100u),
-		 init_err, (unsigned int)(esp_timer_get_time() / 1000000LL));
+		 init_err, (unsigned int)(esp_timer_get_time() / 1000000LL), boot_name());
 }
 
 void bt_hid_hosts(struct proto_hosts *out)
@@ -674,6 +784,9 @@ int bt_hid_forget(int index)
 		bool drop = peer_connected && bda_eq(peer_bda, bda);
 		bool was_chosen = has_chosen && bda_eq(chosen_bda, bda);
 
+		if (drop) {
+			watch_drop();
+		}
 		if (was_chosen) {
 			has_chosen = false;
 		}
@@ -709,6 +822,9 @@ int bt_hid_pair(void)
 	if (started) {
 		pairing = true;
 		has_chosen = false;
+		if (drop) {
+			watch_drop();
+		}
 	}
 	xSemaphoreGive(state_lock);
 	if (!started) {
@@ -771,6 +887,7 @@ int bt_hid_use(int index)
 		if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
 			drop = true;
 			memcpy(active, peer_bda, 6);
+			watch_drop();
 		} else if (!peer_connected) {
 			need_adv = true;
 		}

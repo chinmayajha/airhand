@@ -19,6 +19,7 @@ reply:    <id> ok [data]\n
 - `<id>` is a decimal number of up to 10 digits. A request without an id gets a reply with id `0`.
 - A request line can be up to 255 bytes. A longer line gets `err line too long`.
 - The dongle also writes event lines (`evt connected`, `evt a2dp=streaming`, `evt hfp=audio rate=16000`). A client matches replies by `<id>` followed by `ok` or `err`.
+- `evt stuck restart=yes` comes when the board asked the controller to drop the connected host (`use`, `pair`, `forget`, `unpair`) and the drop did not end within the link's supervision timeout plus 3 s (at least 5 s). The board then restarts by itself, keeps the chosen host and the pairing state, and gives `boot=guard` in `status` after the restart. It forgets the mode, `audio rx`, the queued microphone sound and the results of earlier requests, so a client sets the mode again. With `restart=no`, the stuck drop came within 60 s after such a restart: the board does not restart again, and no host can connect until a restart.
 - While `audio rx` is on, `evt rx_drop=<n>` gives the new count of audio blocks that the dongle could not send to the host, each time the count changes. With the `a2dp=` and `hfp=` events a client can tell silence (the link is up and the host plays nothing) from lost audio, with no `audio status` poll.
 
 ## Verbs
@@ -40,7 +41,7 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `mode` | `[touch\|pointer]` | Sets how `tap`, `hold`, `swipe` and `move` reach the host (`pointer` for iOS, `touch` for Android). With no argument, replies the current mode. |
 | `reset` | | Releases every key/button, stops RX audio streaming, and clears the TX audio buffer. Send before closing. |
 | `result` | `<id>` | Resends the reply to an earlier request (last 8 kept). |
-| `status` | | Replies `ok conn=yes\|no sec=<level> interval_ms=<n> hid_init=<err> uptime_s=<n>`. |
+| `status` | | Replies `ok conn=yes\|no sec=<level> interval_ms=<n> hid_init=<err> uptime_s=<n> boot=<cause>`. `boot` is why the board last started: `power` (power on, or the `EN` reset line, which the ESP32 cannot tell apart), `guard` (the board restarted after a stuck drop, see `evt stuck`), `software`, `crash`, `brownout` or `other`. |
 | `hosts` | | Replies `ok count=<n> use=<addr\|any> conn=<addr\|none>`. |
 | `host` | `<index>` | Replies `ok addr=<addr> name=<name>`. |
 | `use` | `<addr\|any>` | Restricts BLE HID and Classic audio connections to one paired host, or `any`. |
