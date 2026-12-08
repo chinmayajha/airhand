@@ -214,6 +214,12 @@ def test_a_switch_that_the_guard_cannot_finish_says_why(plugged, behaviour, reas
     assert (unavailable.value.reason, dongle.restarts) == (reason, restarts)
 
 
+def test_a_board_that_does_not_come_back_from_its_restart_is_reported_lost(plugged):
+    fake = plugged(hosts=HOSTS, drop_sticks=True, restart_s=60)
+    with pytest.raises(DongleLost, match="did not answer after it restarted"):
+        Dongle(port=fake.port).use("Tablet", wait_s=1)
+
+
 def test_a_board_restart_ends_an_open_audio_stream_with_its_own_error(plugged):
     fake = plugged(hosts=HOSTS, drop_sticks=True, a2dp_state="streaming")
     switched = []
