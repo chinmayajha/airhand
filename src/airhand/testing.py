@@ -10,7 +10,7 @@ import os
 import select
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 from airhand._dongle import FIRMWARE, KEYS, MEDIA, MODIFIERS
 from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame
@@ -43,6 +43,7 @@ class FakeDongle:
         reconnects: bool = True,
         restart_s: float = 0.2,
         guard_after_s: float = 0.05,
+        boot_noise: bool = False,
     ) -> None:
         self.serial_number = serial_number
         self.host_connected = host_connected
@@ -68,6 +69,7 @@ class FakeDongle:
         self.reconnects = reconnects
         self.restart_s = restart_s
         self.guard_after_s = guard_after_s
+        self.boot_noise = boot_noise
         self.boot = "power"
         self._started = time.monotonic()
         self._stuck_on: str | None = None
@@ -77,8 +79,10 @@ class FakeDongle:
         self._replies: dict[str, str] = {}
         self._rx_enabled = threading.Event()
         self._write_lock = threading.Lock()
-        self._master, slave = os.openpty()
-        self.port = os.ttyname(slave)
+        self._timers: list[threading.Timer] = []
+        # The slave stays open so that the master can read while no client holds the port.
+        self._master, self._slave = os.openpty()
+        self.port = os.ttyname(self._slave)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -108,8 +112,12 @@ class FakeDongle:
         if self._stop.is_set():
             return
         self._stop.set()
+        for timer in self._timers:
+            timer.cancel()
         self._thread.join()
-        os.close(self._master)
+        with self._write_lock:
+            os.close(self._master)
+        os.close(self._slave)
 
     def __enter__(self) -> FakeDongle:
         return self
@@ -279,7 +287,7 @@ class FakeDongle:
         self.chosen = None if arg == "any" else arg.upper()
         if self.drop_sticks and leaving not in (None, self.chosen):
             self._stuck_on = leaving
-            threading.Timer(self.guard_after_s, self._guard).start()
+            self._later(self.guard_after_s, self._guard)
         return "ok"
 
     def _guard(self) -> None:
@@ -287,8 +295,15 @@ class FakeDongle:
         if not self.guard_restarts:
             return
         self._down.set()
-        self._write(bytes((0xFF, 0xFE, 2, 1, 0x00, 0x04)))
-        threading.Timer(self.restart_s, self._start_after_guard).start()
+        if self.boot_noise:
+            # Boot ROM bytes at the wrong baud rate that look like the header of a 1024-byte call audio frame.
+            self._write(bytes((0xFF, 0xFE, 2, 1, 0x00, 0x04)))
+        self._later(self.restart_s, self._start_after_guard)
+
+    def _later(self, delay_s: float, action: Callable[[], None]) -> None:
+        timer = threading.Timer(delay_s, action)
+        self._timers.append(timer)
+        timer.start()
 
     def _start_after_guard(self) -> None:
         self.boot = "guard"
