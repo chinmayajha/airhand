@@ -13,6 +13,7 @@
 #include "esp_gatts_api.h"
 #include "esp_hid_common.h"
 #include "esp_hidd.h"
+#include "esp_idf_version.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -104,7 +105,12 @@ static SemaphoreHandle_t state_lock;
 static esp_hidd_dev_t *hid_dev;
 static bool bt_started;
 static int hid_init_err;
+#define NO_CONN 0xFFFF
+
 static bool peer_connected;
+static uint16_t active_conn = NO_CONN;
+static uint16_t rejected_conn = NO_CONN;
+static uint16_t leaving_conn = NO_CONN;
 static bool peer_secure;
 static uint8_t peer_bda[6];
 static uint16_t interval_units;
@@ -137,6 +143,8 @@ static esp_ble_adv_params_t adv_params = {
 	.adv_type          = ADV_TYPE_IND,
 	.own_addr_type     = BLE_ADDR_TYPE_RANDOM,
 	.channel_map       = ADV_CHNL_ALL,
+	/* No accept list for the chosen host: Bluedroid here does not resolve private addresses while
+	 * advertising, so a phone would never match. An unchosen host is dropped after it connects. */
 	.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY,
 };
 
@@ -342,51 +350,81 @@ void __wrap_smp_check_auth_req(void *cb, void *data)
 	link_encrypted_step = false;
 }
 
+#if ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(5, 5, 6)
+#error "The two SMP wraps are for ESP-IDF v5.5.6 only: remove them and their linker flags"
+#endif
+
 void __wrap_btm_sec_clear_ble_keys(void *dev_rec)
 {
 	if (!link_encrypted_step) {
 		__real_btm_sec_clear_ble_keys(dev_rec);
 	}
 }
+/* Each link event comes once for every GATT service of esp_hid, with the same conn_id. */
+enum link_part { LINK_FIRST, LINK_REPEAT, LINK_OTHER };
+
+static enum link_part claim(uint16_t *slot, uint16_t conn, bool first)
+{
+	if (first) {
+		*slot = conn;
+		return LINK_FIRST;
+	}
+	return *slot == conn ? LINK_REPEAT : LINK_OTHER;
+}
+
 static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp_ble_gatts_cb_param_t *param)
 {
 	if (event == ESP_GATTS_CONNECT_EVT) {
-		bool reject = false;
+		uint16_t conn = param->connect.conn_id;
 		uint8_t identity[6];
 		bool bonded = peer_identity(param->connect.remote_bda, identity);
+		enum link_part accepted = LINK_OTHER;
+		enum link_part rejected = LINK_OTHER;
 
 		xSemaphoreTake(state_lock, portMAX_DELAY);
-		if (pairing ? bonded : has_chosen && !bda_eq(chosen_bda, param->connect.remote_bda)) {
-			reject = true;
-		} else if (!peer_connected) {
+		bool known = conn == active_conn || conn == rejected_conn;
+		bool unwanted = pairing ? bonded : has_chosen && !bda_eq(chosen_bda, param->connect.remote_bda);
+
+		leaving_conn = NO_CONN;
+		rejected = claim(&rejected_conn, conn, !known && (unwanted || peer_connected));
+		accepted = claim(&active_conn, conn, !known && rejected == LINK_OTHER);
+		if (accepted == LINK_FIRST) {
 			peer_connected = true;
 			peer_secure = false;
 			memcpy(peer_bda, param->connect.remote_bda, 6);
 		}
 		xSemaphoreGive(state_lock);
 
-		if (reject) {
+		if (rejected == LINK_FIRST) {
 			esp_ble_gap_disconnect(param->connect.remote_bda);
+		}
+		if (accepted == LINK_OTHER) {
 			return;
 		}
-		request_fast_interval(param->connect.remote_bda);
+		if (accepted == LINK_FIRST) {
+			request_fast_interval(param->connect.remote_bda);
+		}
 	} else if (event == ESP_GATTS_DISCONNECT_EVT) {
-		bool was_active = false;
-		bool still_connected = false;
+		uint16_t conn = param->disconnect.conn_id;
+		bool restart = false;
 
 		xSemaphoreTake(state_lock, portMAX_DELAY);
-		if (peer_connected && bda_eq(peer_bda, param->disconnect.remote_bda)) {
-			was_active = true;
+		bool left = claim(&leaving_conn, conn, conn == active_conn) != LINK_OTHER;
+
+		if (conn == active_conn) {
+			active_conn = NO_CONN;
 			peer_connected = false;
 			peer_secure = false;
 			interval_units = 0;
+		} else if (conn == rejected_conn) {
+			rejected_conn = NO_CONN;
+			restart = !peer_connected && !left;
 		}
-		still_connected = peer_connected;
 		xSemaphoreGive(state_lock);
 
-		if (!was_active) {
-			/* Rejected peer disconnected: esp_hid never saw its connect, so restart adv here. */
-			if (!still_connected) {
+		if (!left) {
+			/* esp_hid never saw a rejected host connect, so it restarts no advertising for it. */
+			if (restart) {
 				start_adv();
 			}
 			return;
