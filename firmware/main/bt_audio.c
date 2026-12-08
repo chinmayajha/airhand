@@ -432,20 +432,18 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 		}
 		break;
 	case ESP_HF_CLIENT_AUDIO_STATE_EVT:
-		if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC) {
+		if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC ||
+		    param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
+			uint32_t rate = param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED_MSBC ? 16000 : 8000;
+
+			/* Microphone sound that a client queued for an earlier voice channel must not start this one. */
+			bt_audio_tx_clear();
 			xSemaphoreTake(audio_lock, portMAX_DELAY);
-			hfp_rate = 16000;
+			hfp_rate = rate;
 			hfp_state = HFP_AUDIO;
 			xSemaphoreGive(audio_lock);
 			esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
-			uart_say("evt hfp=audio rate=16000");
-		} else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_CONNECTED) {
-			xSemaphoreTake(audio_lock, portMAX_DELAY);
-			hfp_rate = 8000;
-			hfp_state = HFP_AUDIO;
-			xSemaphoreGive(audio_lock);
-			esp_hf_client_register_data_callback(hf_incoming_cb, hf_outgoing_cb);
-			uart_say("evt hfp=audio rate=8000");
+			uart_say("evt hfp=audio rate=%lu", (unsigned long)rate);
 		} else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
 			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			if (hfp_state == HFP_AUDIO) {
