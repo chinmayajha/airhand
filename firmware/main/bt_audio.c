@@ -209,6 +209,14 @@ static void parse_sbc_cfg(const esp_a2d_cie_sbc_t *sbc)
 	a2dp_ch = (sbc->ch_mode == ESP_A2D_SBC_CIE_CH_MODE_MONO) ? 1 : 2;
 }
 
+/* Call with audio_lock held. A timer callback that already runs finds the window closed and pages nobody. */
+static void follow_stop(void)
+{
+	follow_until = 0;
+	follow_a2dp = follow_hfp = false;
+	esp_timer_stop(follow_timer);
+}
+
 static void follow_connect(bool a2dp, bool hfp)
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
@@ -535,6 +543,8 @@ void bt_audio_set_chosen(bool active, const uint8_t bda[6])
 	if (audio_has_chosen) {
 		memcpy(audio_chosen_bda, bda, 6);
 	}
+	/* The board must not page the old host back; a caller that keeps a connected host follows it again. */
+	follow_stop();
 	started = audio_started;
 	has_a2dp = a2dp_state != A2DP_IDLE;
 	has_hfp = hfp_state != HFP_IDLE;
@@ -566,8 +576,16 @@ void bt_audio_follow(const uint8_t bda[6])
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
 	memcpy(follow_bda, bda, 6);
 	follow_until = esp_timer_get_time() + FOLLOW_WINDOW_US;
+	bool on_air = hfp_state == HFP_AUDIO;
+
+	follow_a2dp = follow_hfp = on_air;
 	xSemaphoreGive(audio_lock);
-	follow_connect(true, true);
+	if (!on_air) {
+		follow_connect(true, true);
+	} else if (!esp_timer_is_active(follow_timer)) {
+		/* As in follow_retry: no page while a voice channel is open. */
+		esp_timer_start_once(follow_timer, FOLLOW_RETRY_US);
+	}
 }
 
 void bt_audio_status(char *out, size_t len)
@@ -704,7 +722,7 @@ void bt_audio_forget(const uint8_t bda[6])
 
 	memcpy(peer, bda, 6);
 	if (memcmp(follow_bda, bda, 6) == 0) {
-		follow_until = 0;
+		follow_stop();
 	}
 	xSemaphoreGive(audio_lock);
 
@@ -731,7 +749,7 @@ int bt_audio_unpair(void)
 	memcpy(cur_a2dp, a2dp_peer, 6);
 	memcpy(cur_hfp, hfp_peer, 6);
 	audio_has_chosen = false;
-	follow_until = 0;
+	follow_stop();
 	xSemaphoreGive(audio_lock);
 
 	if (!started) {
