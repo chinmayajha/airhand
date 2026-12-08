@@ -448,7 +448,7 @@ class Dongle:
         """Stream audio in real time into the phone's Bluetooth headset microphone over HFP SCO.
 
         Waits ``wait_s`` for the voice channel; ``keep_open`` leaves a channel that this call opened.
-        Returns the count of audio blocks that the board could not send.
+        Returns the count of audio frames that the board had no room for; 0 does not prove that the phone got them.
         """
         clip = _coerce_clip(audio, sample_rate)
         status, opened_sco = self._prepare_hfp_tx(open_sco, wait_s)
