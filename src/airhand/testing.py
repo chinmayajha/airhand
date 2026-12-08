@@ -42,6 +42,7 @@ class FakeDongle:
         guard_restarts: bool = True,
         reconnects: bool = True,
         restart_s: float = 0.2,
+        guard_after_s: float = 0.05,
     ) -> None:
         self.serial_number = serial_number
         self.host_connected = host_connected
@@ -66,6 +67,7 @@ class FakeDongle:
         self.guard_restarts = guard_restarts
         self.reconnects = reconnects
         self.restart_s = restart_s
+        self.guard_after_s = guard_after_s
         self.boot = "power"
         self._started = time.monotonic()
         self._stuck_on: str | None = None
@@ -277,7 +279,7 @@ class FakeDongle:
         self.chosen = None if arg == "any" else arg.upper()
         if self.drop_sticks and leaving not in (None, self.chosen):
             self._stuck_on = leaving
-            threading.Timer(0.05, self._guard).start()
+            threading.Timer(self.guard_after_s, self._guard).start()
         return "ok"
 
     def _guard(self) -> None:
@@ -285,7 +287,7 @@ class FakeDongle:
         if not self.guard_restarts:
             return
         self._down.set()
-        self._write(b"\x00rst:boot\r\n")
+        self._write(bytes((0xFF, 0xFE, 2, 1, 0x00, 0x04)))
         threading.Timer(self.restart_s, self._start_after_guard).start()
 
     def _start_after_guard(self) -> None:
