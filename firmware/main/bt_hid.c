@@ -883,8 +883,8 @@ int bt_hid_use(const uint8_t *addr)
 {
 	xSemaphoreTake(state_lock, portMAX_DELAY);
 	bool started = bt_started;
-	pairing = false;
 	if (!addr) {
+		pairing = false;
 		has_chosen = false;
 		bool need_adv = started && !peer_connected;
 		xSemaphoreGive(state_lock);
@@ -913,6 +913,7 @@ int bt_hid_use(const uint8_t *addr)
 	uint8_t active[6];
 
 	xSemaphoreTake(state_lock, portMAX_DELAY);
+	pairing = false;
 	has_chosen = true;
 	memcpy(chosen_bda, target, 6);
 	if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
