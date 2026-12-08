@@ -160,6 +160,11 @@ void uart_link_init(const struct proto_ops *ops, uart_audio_tx_cb on_audio_tx)
 	uart_flush_input(UART_PORT);
 }
 
+void uart_link_flush(void)
+{
+	uart_wait_tx_done(UART_PORT, pdMS_TO_TICKS(100));
+}
+
 void uart_link_start(void)
 {
 	xTaskCreatePinnedToCore(uart_cmd_task, "uart_cmd", CMD_TASK_STACK, NULL, CMD_TASK_PRIO, NULL, 1);
