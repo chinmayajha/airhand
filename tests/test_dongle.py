@@ -191,10 +191,11 @@ def test_call_commands_reach_the_dongle_and_the_call_state_follows(plugged):
     ]
 
 
-def test_a_switch_from_a_host_that_does_not_leave_waits_through_the_board_restart(plugged):
-    fake = plugged(hosts=HOSTS, drop_sticks=True)
+@pytest.mark.parametrize("guard_after_s", [0.05, 0.6])
+def test_a_switch_from_a_host_that_does_not_leave_waits_through_the_board_restart(plugged, guard_after_s):
+    fake = plugged(hosts=HOSTS, drop_sticks=True, guard_after_s=guard_after_s)
     with Dongle(port=fake.port, touch=True) as dongle:
-        assert dongle.use("Tablet", wait_s=3).name == "Tablet"
+        assert dongle.use("Tablet", wait_s=0.2).name == "Tablet"
         dongle.tap(0.5, 0.5)
         assert (dongle.restarts, dongle.status()["boot"], fake.mode) == (1, "guard", "touch")
     assert ("tap", "0.5000", "0.5000") in fake.commands

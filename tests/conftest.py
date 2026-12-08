@@ -16,6 +16,8 @@ def fast(monkeypatch):
     monkeypatch.setattr(_dongle, "HOST_WAIT_S", 0.5)
     monkeypatch.setattr(_dongle, "PORT_WAIT_S", 1.0)
     monkeypatch.setattr(_dongle, "REPLY_WAIT_S", 0.3)
+    monkeypatch.setattr(_dongle, "RESTART_WAIT_S", 1.0)
+    monkeypatch.setattr(_dongle, "GUARD_WAIT_S", 1.0)
 
 
 @pytest.fixture

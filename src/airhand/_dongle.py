@@ -37,6 +37,7 @@ WHEEL_STEP_S = 0.015
 HOST_WAIT_S = 10.0
 PORT_WAIT_S = 10.0
 RESTART_WAIT_S = 10.0
+GUARD_WAIT_S = 40.0
 GUARD_QUIET_S = 60
 POLL_S = 0.1
 AUDIO_QUEUE_MAX = 512
@@ -304,31 +305,24 @@ class Dongle:
     def use(self, host: str | None, wait_s: float = 20.0) -> Host | None:
         """Let only ``host`` (an address or a name) connect, and wait until it has; ``None`` lets any paired host in.
 
-        When the old host does not leave, the board restarts itself; ``use`` waits through the restart, and
-        ``restarts`` counts it.
+        When another host is connected, the wait is at least ``GUARD_WAIT_S``: if that host does not leave, the
+        board restarts itself after up to 35 s. ``use`` waits through the restart, gives the host ``wait_s`` more
+        after it, and ``restarts`` counts it.
         """
         if host is None:
             with self._lock:
                 self._host_request("use", "any")
             return None
-        target = find_host(self.hosts(), host)
+        hosts = self.hosts()
+        target = find_host(hosts, host)
+        leaving = any(h.connected and h.address != target.address for h in hosts)
         restarts = self.restarts
         self._stuck.clear()
         with self._lock:
             self._host_request("use", target.address)
-        deadline = time.monotonic() + wait_s
+        if self._wait_for_host(target, max(wait_s, GUARD_WAIT_S) if leaving else wait_s, wait_s):
+            return target
         name = target.name or target.address
-        while time.monotonic() < deadline:
-            if self._stuck.is_set():
-                raise HostUnavailable(
-                    f"The board could not drop the old host, so {name} cannot connect: unplug the board and plug it in",
-                    "stuck",
-                )
-            with suppress(BoardRestarted):
-                linked = int(self.status().get("sec", "0")) >= 2
-                if linked and any(h.connected and h.address == target.address for h in self.hosts()):
-                    return target
-            time.sleep(POLL_S)
         if self.restarts != restarts:
             raise HostUnavailable(
                 f"{name} did not connect within {wait_s:g} s after the board restarted, because the old host did not "
@@ -339,6 +333,26 @@ class Dongle:
             f"{name} did not connect within {wait_s:g} s: turn on its Bluetooth and keep it in range",
             "not connected",
         )
+
+    def _wait_for_host(self, target: Host, wait_s: float, after_restart_s: float) -> bool:
+        deadline = time.monotonic() + wait_s
+        restarts = self.restarts
+        while time.monotonic() < deadline:
+            if self._stuck.is_set():
+                raise HostUnavailable(
+                    f"The board could not drop the old host, so {target.name or target.address} cannot connect: "
+                    "unplug the board and plug it in",
+                    "stuck",
+                )
+            with suppress(BoardRestarted):
+                linked = int(self.status().get("sec", "0")) >= 2
+                if linked and any(h.connected and h.address == target.address for h in self.hosts()):
+                    return True
+            if self.restarts != restarts:
+                restarts = self.restarts
+                deadline = max(deadline, time.monotonic() + after_restart_s)
+            time.sleep(POLL_S)
+        return False
 
     def pair(self, wait_s: float = 120.0) -> Host:
         """Turn away every paired host until a new one pairs, and let only that one connect."""
@@ -596,13 +610,22 @@ class Dongle:
         with self._lost_during("restart"):
             while not self._back_from_restart():
                 if time.monotonic() > deadline:
-                    self._drop_link()
-                    raise DongleLost(f"The board did not answer within {RESTART_WAIT_S:g} s after it restarted")
+                    break
                 time.sleep(POLL_S)
-            self._restarting.clear()
-            self.restarts += 1
-            log.warning("The board restarted, because a host did not leave; the mode is set again")
-            self._set_mode(self.identity, self._link.port)
+            else:
+                self._restarting.clear()
+                if self._drives_host:
+                    self._set_mode(self.identity, self._link.port)
+                self._count_restart()
+                return
+        # The boot ROM talks at another baud rate, and its bytes can look like the start of an audio frame.
+        self._drop_link()
+        self.identity = self._connect(wait_s=PORT_WAIT_S)
+        self._count_restart()
+
+    def _count_restart(self) -> None:
+        self.restarts += 1
+        log.warning("The board restarted, because a host did not leave; the mode is set again")
 
     def _back_from_restart(self) -> bool:
         reply = self._exchange(("status",), REPLY_WAIT_S)
@@ -752,8 +775,9 @@ class Dongle:
         log.debug("skipped a line of %d characters that is not this reply", len(line))
 
     def _on_event(self, event: str) -> None:
-        if event.startswith("stuck "):
-            self._on_stuck(restart=event == "stuck restart=yes")
+        name, _, data = event.partition(" ")
+        if name == "stuck":
+            self._on_stuck(restart=_fields(data).get("restart") == "yes")
             return
         key, _, value = event.partition("=")
         state = value.split(" ")[0]
