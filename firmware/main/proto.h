@@ -61,11 +61,12 @@ struct proto_ops {
 	const char *chip_id;
 	int hid_init_err;
 	void (*hosts)(struct proto_hosts *out);
-	/* Lets only list[index] of hosts() connect and drops any other; -1 lets every paired host connect again.
-	 * use and pair give -EBUSY while a host that the board dropped never left. */
-	int (*use)(int index);
+	/* Lets only the paired host with this address connect and drops any other; NULL lets every paired host connect
+	 * again. use and forget give -ENOENT for an address that no paired host has; use and pair give -EBUSY while a
+	 * host that the board dropped never left. */
+	int (*use)(const uint8_t *addr);
 	int (*pair)(void);
-	int (*forget)(int index);
+	int (*forget)(const uint8_t addr[6]);
 	/* Optional Bluetooth audio callbacks (A2DP sink + HFP hands-free). */
 	void (*audio_status)(char *out, size_t len);
 	int (*audio_rx)(enum proto_audio_src src);
