@@ -3,6 +3,7 @@ import threading
 import pytest
 
 from airhand import (
+    AudioClip,
     BoardRestarted,
     Dongle,
     DongleLost,
@@ -223,3 +224,14 @@ def test_a_board_restart_ends_an_open_audio_stream_with_its_own_error(plugged):
             next(chunks)
         switch.join()
     assert [host.name for host in switched] == ["Tablet"]
+
+
+def test_a_board_restart_during_play_is_raised_not_counted_as_no_loss(plugged):
+    fake = plugged(hosts=HOSTS, drop_sticks=True, hfp_state="audio")
+    speech = AudioClip(b"\x01\x00" * 16000, sample_rate=16000)
+    with Dongle(port=fake.port) as dongle:
+        switch = threading.Timer(0.1, lambda: dongle.use("Tablet", wait_s=3))
+        switch.start()
+        with pytest.raises(BoardRestarted):
+            dongle.play(speech)
+        switch.join()
