@@ -19,6 +19,7 @@ reply:    <id> ok [data]\n
 - `<id>` is a decimal number of up to 10 digits. A request without an id gets a reply with id `0`.
 - A request line can be up to 255 bytes. A longer line gets `err line too long`.
 - The dongle also writes event lines (`evt connected`, `evt a2dp=streaming`, `evt hfp=audio rate=16000`). A client matches replies by `<id>` followed by `ok` or `err`.
+- While `audio rx` is on, `evt rx_drop=<n>` gives the new count of audio blocks that the dongle could not send to the host, each time the count changes. With the `a2dp=` and `hfp=` events a client can tell silence (the link is up and the host plays nothing) from lost audio, with no `audio status` poll.
 
 ## Verbs
 

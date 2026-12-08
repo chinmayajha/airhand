@@ -168,10 +168,17 @@ static void enqueue_rx(uint8_t chan, uint8_t meta, const uint8_t *pcm, size_t le
 static void audio_uart_tx_task(void *arg)
 {
 	(void)arg;
+	uint32_t told_drops = 0;
+
 	for (;;) {
 		size_t sz = 0;
 		struct rx_packet *pkt = (struct rx_packet *)xRingbufferReceive(rx_rb, &sz, pdMS_TO_TICKS(50));
+		uint32_t drops = __atomic_load_n(&rx_drops, __ATOMIC_RELAXED);
 
+		if (drops != told_drops && rx_src != AUDIO_SRC_OFF) {
+			told_drops = drops;
+			uart_say("evt rx_drop=%lu", (unsigned long)drops);
+		}
 		if (!pkt) {
 			continue;
 		}

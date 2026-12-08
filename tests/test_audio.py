@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from airhand import AudioClip, Dongle, DongleLost, HostUnavailable, Refused, WrongFirmware
+from airhand import AudioClip, Dongle, DongleLost, HostUnavailable, LinkEvent, Refused, WrongFirmware
 from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame
 
 DATA = Path(__file__).parent / "data"
@@ -177,6 +177,37 @@ def test_play_keeps_sco_open_when_already_active(plugged):
     assert ("audio", "sco", "on") not in fake.commands
     assert ("audio", "sco", "off") not in fake.commands
     assert fake.tx_audio == clip.pcm
+
+
+def test_stream_gives_each_block_its_channel_and_the_link_changes(plugged):
+    fake = plugged(a2dp_state="connected", hfp_state="audio")
+    chunk = b"\x01\x02" * 160
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(events=True) as items:
+        fake.say_event("a2dp=streaming")
+        fake.say_event("rx_drop=4")
+        fake.inject_audio(chunk, sample_rate=16000, channels=1, source="hfp")
+        fake.say_event("hfp=audio rate=8000")
+        got = [next(items) for _ in range(5)]
+
+    assert [(e.link, e.state) for e in got if isinstance(e, LinkEvent)] == [
+        ("media", "connected"),
+        ("call", "audio"),
+        ("media", "streaming"),
+        ("call", "audio"),
+    ]
+    block = got[3]
+    assert (block.channel, block.pcm, block.dropped) == ("call", chunk, 4)
+    assert block.at >= got[2].at
+
+
+def test_play_names_a_voice_channel_that_the_host_did_not_open(plugged):
+    fake = plugged(hfp_state="connected")
+    fake.opens_voice_channel = False
+    clip = AudioClip(b"\x00\x00" * 160, sample_rate=16000, channels=1)
+    with Dongle(port=fake.port) as dongle, pytest.raises(HostUnavailable) as refusal:
+        dongle.play(clip, wait_s=0.3)
+
+    assert refusal.value.reason == "no voice channel"
 
 
 def test_play_refuses_when_hfp_is_not_connected(plugged):

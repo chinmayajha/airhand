@@ -56,6 +56,7 @@ class FakeDongle:
         self.rx_drops = 0
         self.tx_drops = 0
         self.call_state = "idle"
+        self.opens_voice_channel = True
         self.tx_audio = bytearray()
         self.commands: list[tuple[str, ...]] = []
         self._replies: dict[str, str] = {}
@@ -83,6 +84,10 @@ class FakeDongle:
         for offset in range(0, len(pcm), 512):
             frame = encode_frame(chan, sample_rate, channels, pcm[offset : offset + 512])
             self._write(frame)
+
+    def say_event(self, event: str) -> None:
+        """Sends an event line, as the board does for a sound link change or lost audio (``a2dp=streaming``)."""
+        self._write(f"evt {event}\n".encode())
 
     def unplug(self) -> None:
         if self._stop.is_set():
@@ -227,7 +232,8 @@ class FakeDongle:
             return "err bad args"
         if self.hfp_state == "idle":
             return "err not connected"
-        self.hfp_state = "audio" if args[0] == "on" else "connected"
+        if self.opens_voice_channel:
+            self.hfp_state = "audio" if args[0] == "on" else "connected"
         return "ok"
 
     def _host_reply(self, words: tuple[str, ...]) -> str:
