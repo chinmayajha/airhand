@@ -20,10 +20,12 @@ CHAN_A2DP_RX = 4  # SBC frames as the phone sent them; 1 was decoded PCM up to f
 CHAN_HFP_RX = 2
 CHAN_HFP_TX = 3
 VALID_CHANS = frozenset({CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX})
+PCM_CHANS = frozenset({CHAN_HFP_RX, CHAN_HFP_TX})
 
 RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000)
 _RATE_TO_CODE = {hz: i for i, hz in enumerate(RATES)}
 _STEREO_BIT = 0x10
+_META_BITS = 0x0F | _STEREO_BIT
 _CRC_TABLE = tuple(
     (lambda v: [v := ((v << 1) ^ 0x07) & 0xFF if (v & 0x80) else (v << 1) & 0xFF for _ in range(8)][-1])(i)
     for i in range(256)
@@ -66,15 +68,20 @@ def encode_frame(chan: int, sample_rate: int, channels: int, payload: bytes) -> 
 
 
 class StreamDemux:
-    """Splits one serial byte stream into UTF-8 control lines and ``0xFF 0xFE`` binary audio frames."""
+    """Splits one serial byte stream into UTF-8 control lines and ``0xFF 0xFE`` binary audio frames.
+
+    Only frames on ``channels`` with a valid header reach ``on_frame``; PCM frames hold whole samples.
+    """
 
     def __init__(
         self,
         on_line: Callable[[str], None],
         on_frame: Callable[[int, int, int, bytes], None],
+        channels: frozenset[int] = VALID_CHANS,
     ) -> None:
         self._on_line = on_line
         self._on_frame = on_frame
+        self._channels = channels
         self._state = 0  # 0=text, 1=sync1, 2=header, 3=payload
         self._line = bytearray()
         self._hdr = bytearray()
@@ -122,23 +129,30 @@ class StreamDemux:
         self._hdr.append(b)
         if len(self._hdr) < 4:
             return
-        chan, _meta, length = struct.unpack("<BBH", self._hdr)
-        if chan not in VALID_CHANS or length > MAX_PAYLOAD:
+        chan, meta, length = struct.unpack("<BBH", self._hdr)
+        if not self._valid_header(chan, meta, length):
+            # Noise, such as boot ROM bytes at another baud rate: the bytes after the sync can start a line.
             self._state = 0
+            for byte in bytes(self._hdr):
+                self._step(byte)
             return
         self._want = length
         self._payload.clear()
         self._state = 3
+
+    def _valid_header(self, chan: int, meta: int, length: int) -> bool:
+        rate, channels = decode_meta(meta)
+        if chan not in self._channels or meta & ~_META_BITS or not rate or length > MAX_PAYLOAD:
+            return False
+        return chan not in PCM_CHANS or length % (2 * channels) == 0
 
     def _step_payload(self, b: int) -> None:
         if len(self._payload) < self._want:
             self._payload.append(b)
             return
         self._state = 0
-        if crc8(self._hdr + self._payload) != b:
-            return
-        rate, channels = decode_meta(self._hdr[1])
-        if rate:
+        if crc8(self._hdr + self._payload) == b:
+            rate, channels = decode_meta(self._hdr[1])
             self._on_frame(self._hdr[0], rate, channels, bytes(self._payload))
 
 
