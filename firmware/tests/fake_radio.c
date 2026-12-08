@@ -83,16 +83,36 @@ static void hosts(struct proto_hosts *out)
 	out->connected = host_connected ? (chosen < 0 ? 0 : chosen) : -1;
 }
 
-static int use(int index)
+static int host_index(const uint8_t addr[6])
 {
+	struct proto_hosts h;
+	char text[PROTO_ADDR_LEN + 1];
+
+	hosts(&h);
+	snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X", addr[0], addr[1], addr[2], addr[3], addr[4],
+		 addr[5]);
+	for (int i = 0; i < h.count; i++) {
+		if (strcmp(h.list[i].addr, text) == 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+static int use(const uint8_t *addr)
+{
+	int index = addr ? host_index(addr) : -1;
+
+	if (addr && index < 0) {
+		return -ENOENT;
+	}
 	chosen = index;
 	return 0;
 }
 
-static int forget(int index)
+static int forget(const uint8_t addr[6])
 {
-	(void)index;
-	return 0;
+	return host_index(addr) < 0 ? -ENOENT : 0;
 }
 
 static int pair(void)

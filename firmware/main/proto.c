@@ -703,6 +703,9 @@ static const char *done(int err)
 	if (err == -EBUSY) {
 		return "err stuck";
 	}
+	if (err == -ENOENT) {
+		return "err unknown host";
+	}
 	snprintf(data, sizeof(data), "err failed %d", err);
 	return data;
 }
@@ -738,45 +741,41 @@ static const char *cmd_host(const struct proto_ops *ops, char *args)
 	return data;
 }
 
-static bool same_addr(const char *a, const char *b)
+/* The radio resolves the address against its bonds in one read, so a bond list that changes in between cannot
+ * give another host. */
+static bool parse_addr(const char *text, uint8_t out[6])
 {
-	while (*a && toupper((unsigned char)*a) == toupper((unsigned char)*b)) {
-		a++;
-		b++;
+	unsigned int b[6];
+	char tail;
+
+	if (strlen(text) != PROTO_ADDR_LEN ||
+	    sscanf(text, "%2x:%2x:%2x:%2x:%2x:%2x%c", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &tail) != 6) {
+		return false;
 	}
-	return *a == *b;
+	for (int i = 0; i < 6; i++) {
+		out[i] = (uint8_t)b[i];
+	}
+	return true;
 }
 
 static const char *cmd_forget(const struct proto_ops *ops, char *args)
 {
-	struct proto_hosts h;
+	uint8_t addr[6];
 
-	ops->hosts(&h);
-	for (int i = 0; i < h.count; i++) {
-		if (same_addr(h.list[i].addr, args)) {
-			return done(ops->forget(i));
-		}
-	}
-	return "err unknown host";
+	return parse_addr(args, addr) ? done(ops->forget(addr)) : "err unknown host";
 }
 
 static const char *cmd_use(const struct proto_ops *ops, char *args)
 {
-	struct proto_hosts h;
+	uint8_t addr[6];
 
 	if (strcmp(args, "any") == 0) {
-		return done(ops->use(-1));
+		return done(ops->use(NULL));
 	}
 	if (strcmp(args, "new") == 0) {
 		return done(ops->pair());
 	}
-	ops->hosts(&h);
-	for (int i = 0; i < h.count; i++) {
-		if (same_addr(h.list[i].addr, args)) {
-			return done(ops->use(i));
-		}
-	}
-	return "err unknown host";
+	return parse_addr(args, addr) ? done(ops->use(addr)) : "err unknown host";
 }
 
 static const struct {

@@ -255,7 +255,9 @@ static const uint8_t *identity_addr(const esp_ble_bond_dev_t *dev)
 	return (dev->bond_key.key_mask & ESP_LE_KEY_PID) ? dev->bond_key.pid_key.static_addr : dev->bd_addr;
 }
 
-static bool peer_identity(const uint8_t bda[6], uint8_t out[6])
+/* The bond whose stack address or identity address is bda: its stack address goes to pseudo, its identity to
+ * identity. */
+static bool find_bond(const uint8_t bda[6], uint8_t pseudo[6], uint8_t identity[6])
 {
 	int count = esp_ble_get_bond_device_num();
 
@@ -271,16 +273,24 @@ static bool peer_identity(const uint8_t bda[6], uint8_t out[6])
 
 	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK) {
 		for (int i = 0; i < count && !found; i++) {
-			const uint8_t *identity = identity_addr(&list[i]);
+			const uint8_t *id = identity_addr(&list[i]);
 
-			if (bda_eq(list[i].bd_addr, bda) || bda_eq(identity, bda)) {
-				memcpy(out, identity, 6);
+			if (bda_eq(list[i].bd_addr, bda) || bda_eq(id, bda)) {
+				memcpy(pseudo, list[i].bd_addr, 6);
+				memcpy(identity, id, 6);
 				found = true;
 			}
 		}
 	}
 	free(list);
 	return found;
+}
+
+static bool peer_identity(const uint8_t bda[6], uint8_t out[6])
+{
+	uint8_t pseudo[6];
+
+	return find_bond(bda, pseudo, out);
 }
 
 static void start_adv(void)
@@ -801,55 +811,40 @@ void bt_hid_hosts(struct proto_hosts *out)
 	free(list);
 }
 
-int bt_hid_forget(int index)
+int bt_hid_forget(const uint8_t addr[6])
 {
-	int count = esp_ble_get_bond_device_num();
+	uint8_t bda[6];
+	uint8_t identity[6];
 
-	if (index < 0 || index >= count) {
+	if (!find_bond(addr, bda, identity)) {
 		return -ENOENT;
 	}
-	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool drop = peer_connected && bda_eq(peer_bda, bda);
+	bool was_chosen = has_chosen && bda_eq(chosen_bda, bda);
 
-	if (!list) {
-		return -ENOMEM;
+	if (drop) {
+		watch_drop();
 	}
-	int err = -ENOENT;
-
-	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK && index < count) {
-		uint8_t bda[6];
-		uint8_t identity[6];
-
-		memcpy(bda, list[index].bd_addr, 6);
-		memcpy(identity, identity_addr(&list[index]), 6);
-		xSemaphoreTake(state_lock, portMAX_DELAY);
-		bool drop = peer_connected && bda_eq(peer_bda, bda);
-		bool was_chosen = has_chosen && bda_eq(chosen_bda, bda);
-
-		if (drop) {
-			watch_drop();
-		}
-		if (was_chosen) {
-			has_chosen = false;
-		}
-		for (int i = 0; i < PROTO_HOSTS_MAX; i++) {
-			if (bda_eq(saved_names[i].bda, bda) || bda_eq(saved_names[i].bda, identity)) {
-				memset(&saved_names[i], 0, sizeof(saved_names[i]));
-			}
-		}
-		save_names();
-		xSemaphoreGive(state_lock);
-		if (was_chosen) {
-			bt_audio_set_chosen(false, NULL);
-		}
-		bt_audio_forget(identity);
-		if (drop) {
-			esp_ble_gap_disconnect(bda);
-		}
-		esp_ble_remove_bond_device(bda);
-		err = 0;
+	if (was_chosen) {
+		has_chosen = false;
 	}
-	free(list);
-	return err;
+	for (int i = 0; i < PROTO_HOSTS_MAX; i++) {
+		if (bda_eq(saved_names[i].bda, bda) || bda_eq(saved_names[i].bda, identity)) {
+			memset(&saved_names[i], 0, sizeof(saved_names[i]));
+		}
+	}
+	save_names();
+	xSemaphoreGive(state_lock);
+	if (was_chosen) {
+		bt_audio_set_chosen(false, NULL);
+	}
+	bt_audio_forget(identity);
+	if (drop) {
+		esp_ble_gap_disconnect(bda);
+	}
+	esp_ble_remove_bond_device(bda);
+	return 0;
 }
 
 int bt_hid_pair(void)
@@ -884,12 +879,12 @@ int bt_hid_pair(void)
 	return 0;
 }
 
-int bt_hid_use(int index)
+int bt_hid_use(const uint8_t *addr)
 {
 	xSemaphoreTake(state_lock, portMAX_DELAY);
 	bool started = bt_started;
 	pairing = false;
-	if (index < 0) {
+	if (!addr) {
 		has_chosen = false;
 		bool need_adv = started && !peer_connected;
 		xSemaphoreGive(state_lock);
@@ -907,50 +902,34 @@ int bt_hid_use(int index)
 	if (!started) {
 		return -ENOTCONN;
 	}
+	uint8_t target[6];
+	uint8_t target_identity[6];
 
-	int count = esp_ble_get_bond_device_num();
-
-	if (index >= count || count <= 0) {
+	if (!find_bond(addr, target, target_identity)) {
 		return -ENOENT;
 	}
-	esp_ble_bond_dev_t *list = calloc((size_t)count, sizeof(*list));
+	bool drop = false;
+	bool need_adv = false;
+	uint8_t active[6];
 
-	if (!list) {
-		return -ENOMEM;
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	has_chosen = true;
+	memcpy(chosen_bda, target, 6);
+	if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
+		drop = true;
+		memcpy(active, peer_bda, 6);
+		watch_drop();
+	} else if (!peer_connected) {
+		need_adv = true;
 	}
-	int err = -ENOENT;
-
-	if (esp_ble_get_bond_device_list(&count, list) == ESP_OK && index < count) {
-		bool drop = false;
-		bool need_adv = false;
-		uint8_t active[6];
-		uint8_t target[6];
-
-		uint8_t target_identity[6];
-
-		memcpy(target, list[index].bd_addr, 6);
-		memcpy(target_identity, identity_addr(&list[index]), 6);
-		xSemaphoreTake(state_lock, portMAX_DELAY);
-		has_chosen = true;
-		memcpy(chosen_bda, target, 6);
-		if (peer_connected && !bda_eq(peer_bda, chosen_bda)) {
-			drop = true;
-			memcpy(active, peer_bda, 6);
-			watch_drop();
-		} else if (!peer_connected) {
-			need_adv = true;
-		}
-		xSemaphoreGive(state_lock);
-		bt_audio_set_chosen(true, target_identity);
-		if (drop) {
-			esp_ble_gap_disconnect(active);
-		} else if (need_adv) {
-			start_adv();
-		} else {
-			bt_audio_follow(target_identity);
-		}
-		err = 0;
+	xSemaphoreGive(state_lock);
+	bt_audio_set_chosen(true, target_identity);
+	if (drop) {
+		esp_ble_gap_disconnect(active);
+	} else if (need_adv) {
+		start_adv();
+	} else {
+		bt_audio_follow(target_identity);
 	}
-	free(list);
-	return err;
+	return 0;
 }
