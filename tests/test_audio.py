@@ -90,6 +90,13 @@ def test_audio_clip_wav_roundtrip_and_resample(tmp_path):
     assert down.duration_s == pytest.approx(0.1, abs=1e-2)
     assert len(down.pcm) % 2 == 0
 
+    tone = _samples(_sine_pcm(440.0, 44100, 0.1))
+    left_only = struct.pack(f"<{2 * len(tone)}h", *(s for sample in tone for s in (sample, 0)))
+    stereo = AudioClip(left_only, sample_rate=44100, channels=2).resampled(22050, channels=2)
+    assert (stereo.channels, stereo.duration_s) == (2, pytest.approx(0.1, abs=1e-3))
+    assert max(map(abs, _samples(stereo.pcm)[0::2])) > 10000
+    assert set(_samples(stereo.pcm)[1::2]) == {0}
+
 
 @pytest.mark.parametrize(("stream", "decoded"), [(MEDIA_SBC, MEDIA), (JOINT_SBC, JOINT)], ids=["stereo", "joint"])
 def test_audio_status_and_record_from_phone(plugged, stream, decoded):
