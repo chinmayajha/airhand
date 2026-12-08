@@ -9,6 +9,7 @@ import json
 import os
 import select
 import threading
+import time
 from collections.abc import Iterable
 
 from airhand._dongle import FIRMWARE, KEYS, MEDIA, MODIFIERS
@@ -37,6 +38,10 @@ class FakeDongle:
         a2dp_rate: int = 44100,
         hfp_state: str = "connected",
         hfp_rate: int = 16000,
+        drop_sticks: bool = False,
+        guard_restarts: bool = True,
+        reconnects: bool = True,
+        restart_s: float = 0.2,
     ) -> None:
         self.serial_number = serial_number
         self.host_connected = host_connected
@@ -57,6 +62,14 @@ class FakeDongle:
         self.tx_drops = 0
         self.call_state = "idle"
         self.opens_voice_channel = True
+        self.drop_sticks = drop_sticks
+        self.guard_restarts = guard_restarts
+        self.reconnects = reconnects
+        self.restart_s = restart_s
+        self.boot = "power"
+        self._started = time.monotonic()
+        self._stuck_on: str | None = None
+        self._down = threading.Event()
         self.tx_audio = bytearray()
         self.commands: list[tuple[str, ...]] = []
         self._replies: dict[str, str] = {}
@@ -127,6 +140,8 @@ class FakeDongle:
         if len(parts) < 2:
             return
         request_id, command, *rest = parts
+        if self._down.is_set():
+            return
         words = _parse_words(command, rest)
         if command not in {"version", "result", "mode"}:
             self.commands.append(words)
@@ -166,7 +181,8 @@ class FakeDongle:
 
     def _status_reply(self) -> str:
         sec = 2 if self.host_connected and not self.unencrypted_replies else 0
-        return f"ok conn={'yes' if self.host_connected else 'no'} sec={sec}"
+        uptime = int(time.monotonic() - self._started)
+        return f"ok conn={'yes' if self.host_connected else 'no'} sec={sec} uptime_s={uptime} boot={self.boot}"
 
     def _reset_reply(self) -> str:
         self.rx_source = "off"
@@ -243,8 +259,13 @@ class FakeDongle:
         if words[0] == "host":
             address, name = self.hosts[int(words[1])]
             return f"ok addr={address} name={name}"
-        connected = (self.chosen or (addresses[0] if addresses else None)) if self.host_connected else None
+        connected = self._connected_host(addresses)
         return f"ok count={len(self.hosts)} use={self.chosen or 'any'} conn={connected or 'none'}"
+
+    def _connected_host(self, addresses: list[str]) -> str | None:
+        if not self.host_connected:
+            return None
+        return self._stuck_on or self.chosen or (addresses[0] if addresses else None)
 
     def _use_reply(self, arg: str, addresses: list[str]) -> str:
         if arg == "new":
@@ -252,8 +273,29 @@ class FakeDongle:
             return "ok"
         if arg != "any" and arg.upper() not in addresses:
             return "err unknown host"
+        leaving = self._connected_host(addresses)
         self.chosen = None if arg == "any" else arg.upper()
+        if self.drop_sticks and leaving not in (None, self.chosen):
+            self._stuck_on = leaving
+            threading.Timer(0.05, self._guard).start()
         return "ok"
+
+    def _guard(self) -> None:
+        self.say_event(f"stuck restart={'yes' if self.guard_restarts else 'no'}")
+        if not self.guard_restarts:
+            return
+        self._down.set()
+        self._write(b"\x00rst:boot\r\n")
+        threading.Timer(self.restart_s, self._start_after_guard).start()
+
+    def _start_after_guard(self) -> None:
+        self.boot = "guard"
+        self._started = time.monotonic()
+        self._stuck_on = None
+        self.host_connected = self.reconnects
+        self.mode = "pointer"
+        self._reset_reply()
+        self._down.clear()
 
 
 def _parse_words(command: str, rest: list[str]) -> tuple[str, ...]:

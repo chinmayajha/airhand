@@ -1,7 +1,21 @@
+import threading
+
 import pytest
 
-from airhand import Dongle, DongleLost, HostUnavailable, Refused, Unsupported, WrongFirmware, _dongle, serial_numbers
+from airhand import (
+    BoardRestarted,
+    Dongle,
+    DongleLost,
+    HostUnavailable,
+    Refused,
+    Unsupported,
+    WrongFirmware,
+    _dongle,
+    serial_numbers,
+)
 from airhand._dongle import boards
+
+HOSTS = [("AA:BB:CC:DD:EE:01", "Phone"), ("AA:BB:CC:DD:EE:02", "Tablet")]
 
 
 def test_commands_reach_the_dongle_as_fractions(plugged):
@@ -175,3 +189,36 @@ def test_call_commands_reach_the_dongle_and_the_call_state_follows(plugged):
         ("tones", "12#"),
         ("end",),
     ]
+
+
+def test_a_switch_from_a_host_that_does_not_leave_waits_through_the_board_restart(plugged):
+    fake = plugged(hosts=HOSTS, drop_sticks=True)
+    with Dongle(port=fake.port, touch=True) as dongle:
+        assert dongle.use("Tablet", wait_s=3).name == "Tablet"
+        dongle.tap(0.5, 0.5)
+        assert (dongle.restarts, dongle.status()["boot"], fake.mode) == (1, "guard", "touch")
+    assert ("tap", "0.5000", "0.5000") in fake.commands
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "reason", "restarts"),
+    [({"reconnects": False}, "restarted", 1), ({"guard_restarts": False}, "stuck", 0)],
+)
+def test_a_switch_that_the_guard_cannot_finish_says_why(plugged, behaviour, reason, restarts):
+    fake = plugged(hosts=HOSTS, drop_sticks=True, **behaviour)
+    dongle = Dongle(port=fake.port)
+    with pytest.raises(HostUnavailable) as unavailable:
+        dongle.use("Tablet", wait_s=1)
+    assert (unavailable.value.reason, dongle.restarts) == (reason, restarts)
+
+
+def test_a_board_restart_ends_an_open_audio_stream_with_its_own_error(plugged):
+    fake = plugged(hosts=HOSTS, drop_sticks=True, a2dp_state="streaming")
+    switched = []
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="a2dp") as chunks:
+        switch = threading.Thread(target=lambda: switched.append(dongle.use("Tablet", wait_s=3)))
+        switch.start()
+        with pytest.raises(BoardRestarted):
+            next(chunks)
+        switch.join()
+    assert [host.name for host in switched] == ["Tablet"]
