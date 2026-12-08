@@ -37,6 +37,8 @@ enum hfp_link_state  { HFP_IDLE = 0,  HFP_CONNECTED,  HFP_AUDIO };
 static SemaphoreHandle_t audio_lock;
 static RingbufHandle_t rx_rb;
 static RingbufHandle_t tx_rb;
+/* A byte ring allows one outstanding receive: a second receiver gets nothing while the first holds its bytes. */
+static SemaphoreHandle_t tx_take_lock;
 static bool audio_started;
 
 static volatile enum a2dp_link_state a2dp_state;
@@ -375,23 +377,23 @@ static void hf_incoming_cb(const uint8_t *buf, uint32_t len)
 
 static uint32_t hf_outgoing_cb(uint8_t *buf, uint32_t len)
 {
-	if (!tx_rb) {
-		memset(buf, 0, len);
-		return len;
-	}
 	uint32_t got = 0;
 
-	/* Ringbuf bytebuf may wrap across the end; up to two reads fill the SCO frame cleanly. */
-	while (got < len) {
-		size_t n = 0;
-		uint8_t *chunk = (uint8_t *)xRingbufferReceiveUpTo(tx_rb, &n, 0, len - got);
+	/* The stack's task must not wait: while a clear holds the ring, this frame is silence, as the clear wants. */
+	if (tx_rb && xSemaphoreTake(tx_take_lock, 0) == pdTRUE) {
+		/* Ringbuf bytebuf may wrap across the end; up to two reads fill the SCO frame cleanly. */
+		while (got < len) {
+			size_t n = 0;
+			uint8_t *chunk = (uint8_t *)xRingbufferReceiveUpTo(tx_rb, &n, 0, len - got);
 
-		if (!chunk || !n) {
-			break;
+			if (!chunk || !n) {
+				break;
+			}
+			memcpy(buf + got, chunk, n);
+			vRingbufferReturnItem(tx_rb, chunk);
+			got += (uint32_t)n;
 		}
-		memcpy(buf + got, chunk, n);
-		vRingbufferReturnItem(tx_rb, chunk);
-		got += (uint32_t)n;
+		xSemaphoreGive(tx_take_lock);
 	}
 	if (got < len) {
 		memset(buf + got, 0, len - got);
@@ -486,8 +488,9 @@ void bt_audio_prepare(void)
 int bt_audio_init(void)
 {
 	bt_audio_prepare();
+	tx_take_lock = xSemaphoreCreateMutex();
 	rx_rb = xRingbufferCreate(RX_RINGBUF_BYTES, RINGBUF_TYPE_NOSPLIT);
-	tx_rb = xRingbufferCreate(TX_RINGBUF_BYTES, RINGBUF_TYPE_BYTEBUF);
+	tx_rb = tx_take_lock ? xRingbufferCreate(TX_RINGBUF_BYTES, RINGBUF_TYPE_BYTEBUF) : NULL;
 	if (!rx_rb || !tx_rb) {
 		return -ENOMEM;
 	}
@@ -664,15 +667,19 @@ int bt_audio_tx_clear(void)
 	if (!tx_rb) {
 		return 0;
 	}
-	for (;;) {
+	xSemaphoreTake(tx_take_lock, portMAX_DELAY);
+	/* The serial task can add sound during the clear; one ring of bytes bounds the loop. */
+	for (size_t cleared = 0; cleared < TX_RINGBUF_BYTES;) {
 		size_t n = 0;
-		void *chunk = xRingbufferReceiveUpTo(tx_rb, &n, 0, 1024);
+		void *chunk = xRingbufferReceiveUpTo(tx_rb, &n, 0, TX_RINGBUF_BYTES - cleared);
 
 		if (!chunk || !n) {
 			break;
 		}
 		vRingbufferReturnItem(tx_rb, chunk);
+		cleared += n;
 	}
+	xSemaphoreGive(tx_take_lock);
 	return 0;
 }
 

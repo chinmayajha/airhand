@@ -60,7 +60,7 @@ The witness for each run: read `status` at the start of each run. `uptime_s` giv
 
 1. The client sends microphone PCM as frames on channel 3. `uart_link.c` (`on_frame`) gives each frame to `bt_audio_push_tx` (`bt_audio.c:679`), which puts it in a ring of 32 KB, about 1 s at 16 kHz. When the ring is full, the frame is lost and `tx_drop` goes up (`bt_audio.c:686`).
 2. Each received voice packet calls `hf_incoming_cb`, which calls `esp_hf_client_outgoing_data_ready()` (`bt_audio.c:373`).
-3. The stack then calls `hf_outgoing_cb` (`bt_audio.c:376`) again and again (`bta_hf_client_sco_event` in ESP-IDF `bta_hf_client_sco.c`). Each call takes one packet of PCM from the ring, or fills silence when the ring is empty (`bt_audio.c:397`). The stack encodes it (mSBC) and gives it to `BTM_WriteScoData`.
+3. The stack then calls `hf_outgoing_cb` (`bt_audio.c:376`) again and again (`bta_hf_client_sco_event` in ESP-IDF `bta_hf_client_sco.c`). Each call takes one packet of PCM from the ring, or fills silence when the ring is empty or a clear of the ring is in progress (`hf_outgoing_cb`). The stack encodes it (mSBC) and gives it to `BTM_WriteScoData`.
 4. `BTM_WriteScoData` (ESP-IDF `stack/btm/btm_sco.c`) queues the packet. When its queue holds 30 packets, it discards the packet. The queue empties only when the controller returns credits for sent packets.
 
 Thus `tx_drop` = 0 tells only this: for speech longer than about 1 s, something took the PCM out of the ring. Step 3 takes PCM out before step 4 can discard it. So a send path that stops after the ring (step 4 or the controller) still empties the ring at the rate of the received packets, and `tx_drop` stays 0. The bench result does not tell "the board did not send" from "the phone did not use what it received".
