@@ -76,6 +76,7 @@ class FakeDongle:
         self.bt = "on"
         self._started = time.monotonic()
         self._stuck_on: str | None = None
+        self._gave_up = False
         self._down = threading.Event()
         self.tx_audio = bytearray()
         self.commands: list[tuple[str, ...]] = []
@@ -284,6 +285,8 @@ class FakeDongle:
     def _use_reply(self, arg: str, addresses: list[str]) -> str:
         if arg not in ("any", "new") and arg.upper() not in addresses:
             return "err unknown host"
+        if self._gave_up and arg != "any":
+            return "err stuck"
         leaving = self._connected_host(addresses)
         self.chosen = None if arg in ("any", "new") else arg.upper()
         # "use any" keeps the connected host; "use new" drops it as a switch does.
@@ -295,6 +298,7 @@ class FakeDongle:
     def _guard(self) -> None:
         self.say_event(f"stuck restart={'yes' if self.guard_restarts else 'no'}")
         if not self.guard_restarts:
+            self._gave_up = True
             return
         self._down.set()
         if self.boot_noise:

@@ -133,6 +133,8 @@ static struct peer_name saved_names[PROTO_HOSTS_MAX];
 static esp_timer_handle_t drop_timer;
 static uint16_t dropping_conn = NO_CONN;
 static int64_t drop_deadline_us;
+/* The guard found a stuck drop and did not restart: no host can connect until a person restarts the board. */
+static bool drop_given_up;
 static uint32_t link_timeout_ms;
 static bool guard_boot;
 
@@ -330,6 +332,7 @@ static void drop_stuck(void *arg)
 	bool stuck = dropping_conn != NO_CONN && now >= drop_deadline_us;
 	bool restart = stuck && !(guard_boot && now < GUARD_QUIET_US);
 
+	drop_given_up = stuck && !restart;
 	if (restart) {
 		guard_note.magic = GUARD_MAGIC;
 		guard_note.chosen = has_chosen;
@@ -512,6 +515,7 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 		if (conn == active_conn) {
 			active_conn = NO_CONN;
 			dropping_conn = NO_CONN;
+			drop_given_up = false;
 			esp_timer_stop(drop_timer);
 			peer_connected = false;
 			peer_secure = false;
@@ -826,6 +830,10 @@ int bt_hid_pair(void)
 	bool drop = peer_connected;
 	uint8_t active[6];
 
+	if (drop_given_up) {
+		xSemaphoreGive(state_lock);
+		return -EBUSY;
+	}
 	memcpy(active, peer_bda, 6);
 	if (started) {
 		pairing = true;
@@ -862,7 +870,11 @@ int bt_hid_use(int index)
 		}
 		return 0;
 	}
+	bool given_up = drop_given_up;
 	xSemaphoreGive(state_lock);
+	if (given_up) {
+		return -EBUSY;
+	}
 	if (!started) {
 		return -ENOTCONN;
 	}

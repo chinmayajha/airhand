@@ -1065,6 +1065,10 @@ def _button(name: str) -> str:
 def _refusal(command: str, reason: str) -> AirhandError:
     if reason == "not connected":
         return HostUnavailable("No host is connected to the dongle: pair it, or turn on the host's Bluetooth", reason)
+    if reason == "stuck":
+        return HostUnavailable(
+            "The board could not drop a host, so no host can connect: unplug the board and plug it in", reason
+        )
     if reason == "not secure":
         return HostUnavailable(
             "The host connected but did not encrypt the link: forget the dongle on the host and pair it again", reason
