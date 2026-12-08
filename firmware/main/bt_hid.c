@@ -391,6 +391,46 @@ static void choose_paired(const uint8_t bda[6], const uint8_t identity[6])
 	}
 }
 
+/* A host that the board turned away can still finish security before its disconnect: only the accepted host may. */
+static bool is_accepted_peer(const uint8_t bda[6])
+{
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	bool connected = peer_connected;
+	uint8_t peer[6];
+
+	memcpy(peer, peer_bda, 6);
+	xSemaphoreGive(state_lock);
+	if (!connected || bda_eq(peer, bda)) {
+		return connected;
+	}
+	/* Both events give the stack's pseudo address; the identity covers a form that is not proven on a board. */
+	uint8_t peer_id[6];
+	uint8_t bda_id[6];
+
+	return peer_identity(peer, peer_id) && peer_identity(bda, bda_id) && bda_eq(peer_id, bda_id);
+}
+
+static void auth_complete(const esp_ble_auth_cmpl_t *auth)
+{
+	if (!is_accepted_peer(auth->bd_addr)) {
+		return;
+	}
+	xSemaphoreTake(state_lock, portMAX_DELAY);
+	peer_secure = auth->success;
+	xSemaphoreGive(state_lock);
+	if (auth->success) {
+		uint8_t identity[6];
+
+		uart_say("evt security sec=2");
+		if (peer_identity(auth->bd_addr, identity)) {
+			choose_paired(auth->bd_addr, identity);
+			bt_audio_follow(identity);
+		}
+	} else {
+		uart_say("evt security_failed err=%u", auth->fail_reason);
+	}
+}
+
 static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
 {
 	switch (event) {
@@ -398,26 +438,15 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 		start_adv();
 		break;
 	case ESP_GAP_BLE_SEC_REQ_EVT:
-		esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr, true);
+		esp_ble_gap_security_rsp(param->ble_security.ble_req.bd_addr,
+					 is_accepted_peer(param->ble_security.ble_req.bd_addr));
 		break;
 	case ESP_GAP_BLE_NC_REQ_EVT:
-		esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr, true);
+		esp_ble_confirm_reply(param->ble_security.key_notif.bd_addr,
+				      is_accepted_peer(param->ble_security.key_notif.bd_addr));
 		break;
 	case ESP_GAP_BLE_AUTH_CMPL_EVT:
-		xSemaphoreTake(state_lock, portMAX_DELAY);
-		peer_secure = param->ble_security.auth_cmpl.success;
-		xSemaphoreGive(state_lock);
-		if (param->ble_security.auth_cmpl.success) {
-			uint8_t identity[6];
-
-			uart_say("evt security sec=2");
-			if (peer_identity(param->ble_security.auth_cmpl.bd_addr, identity)) {
-				choose_paired(param->ble_security.auth_cmpl.bd_addr, identity);
-				bt_audio_follow(identity);
-			}
-		} else {
-			uart_say("evt security_failed err=%u", param->ble_security.auth_cmpl.fail_reason);
-		}
+		auth_complete(&param->ble_security.auth_cmpl);
 		break;
 	case ESP_GAP_BLE_UPDATE_CONN_PARAMS_EVT:
 		if (param->update_conn_params.status == ESP_BT_STATUS_SUCCESS) {
