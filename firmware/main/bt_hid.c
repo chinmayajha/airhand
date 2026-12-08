@@ -452,11 +452,11 @@ static void ble_gap_cb(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *par
 		if (param->update_conn_params.status == ESP_BT_STATUS_SUCCESS) {
 			xSemaphoreTake(state_lock, portMAX_DELAY);
 			link_timeout_ms = param->update_conn_params.timeout * 10u;
+			interval_units = param->update_conn_params.conn_int;
 			xSemaphoreGive(state_lock);
 		}
-		interval_units = param->update_conn_params.conn_int;
 		uart_say("evt params interval_ms=%u.%02u latency=%u timeout_ms=%u",
-			 interval_units * 125u / 100u, interval_units * 125u % 100u,
+			 param->update_conn_params.conn_int * 125u / 100u, param->update_conn_params.conn_int * 125u % 100u,
 			 param->update_conn_params.latency, param->update_conn_params.timeout * 10u);
 		break;
 	default:
