@@ -6,6 +6,7 @@ from airhand._dongle import (
     MEDIA,
     MODIFIERS,
     AirhandError,
+    AudioStream,
     BoardRestarted,
     Dongle,
     DongleLost,
@@ -24,6 +25,7 @@ from airhand._update import update
 __all__ = [
     "AirhandError",
     "AudioClip",
+    "AudioStream",
     "BoardRestarted",
     "BUTTONS",
     "KEYS",

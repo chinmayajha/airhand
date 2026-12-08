@@ -178,13 +178,41 @@ def _host_entry(data: str) -> tuple[str, str]:
 
 
 @dataclass
-class _AudioStream:
+class _Receiver:
     queue: queue.Queue[AudioClip | LinkEvent | object]
     dropped: int = 0
     board_dropped: int = 0
     board_base: int = 0
     events: bool = False
     media: SbcDecoder = field(default_factory=SbcDecoder)
+    stopped: threading.Event = field(default_factory=threading.Event)
+
+
+class AudioStream(Iterator[AudioClip | LinkEvent]):
+    """The blocks of an open :meth:`Dongle.stream_audio`; ``close()`` from any thread ends the iteration."""
+
+    def __init__(self, receiver: _Receiver) -> None:
+        self._receiver = receiver
+
+    def __next__(self) -> AudioClip | LinkEvent:
+        stopped = self._receiver.stopped
+        while not stopped.is_set():
+            try:
+                item = self._receiver.queue.get(timeout=POLL_S)
+            except queue.Empty:
+                continue
+            if stopped.is_set():
+                break
+            if item is _STREAM_EOF:
+                raise DongleLost("The dongle link dropped while streaming audio")
+            if isinstance(item, AirhandError):
+                raise item
+            return item  # type: ignore[return-value]
+        raise StopIteration
+
+    def close(self) -> None:
+        """Ends the iteration within ``POLL_S``; the stream's ``with`` block then stops the board's audio."""
+        self._receiver.stopped.set()
 
 
 def _open_serial(port: str, *, baudrate: int = BAUDRATE, timeout: float = POLL_S) -> Serial:
@@ -226,10 +254,11 @@ class Dongle:
         self._pending: dict[str, tuple[threading.Event, list[tuple[str, str]]]] = {}
         self._pending_lock = threading.Lock()
         self._audio_lock = threading.Lock()
-        self._audio_stream: _AudioStream | None = None
+        self._audio_stream: _Receiver | None = None
         self._touch = touch
         self._restarting = threading.Event()
         self._stuck = threading.Event()
+        self._closed = False
         self.restarts = 0
         self.identity = self._connect(wait_s=0)
 
@@ -401,14 +430,14 @@ class Dongle:
         self._simple("call", "tones", digits)
 
     @contextmanager
-    def _rx_stream(self, source: str, events: bool = False) -> Iterator[tuple[_AudioStream, int]]:
+    def _rx_stream(self, source: str, events: bool = False) -> Iterator[tuple[_Receiver, int]]:
         _validate_audio_source(source)
         running = self.identity.split()[1]
         if source != "hfp" and tuple(map(int, running.split("."))) < MEDIA_FRAMES_SINCE:
             raise WrongFirmware(f"Firmware {running} sends media sound in an older form. Run: airhand setup")
         status = self.audio_status()
         start_drops = _rx_drop_count(status)
-        stream = _AudioStream(queue.Queue(maxsize=AUDIO_QUEUE_MAX), board_base=start_drops, events=events)
+        stream = _Receiver(queue.Queue(maxsize=AUDIO_QUEUE_MAX), board_base=start_drops, events=events)
         if events:
             for key, link in SOUND_LINKS.items():
                 stream.queue.put_nowait(LinkEvent(link, status.get(key, "idle"), time.monotonic()))
@@ -422,19 +451,27 @@ class Dongle:
         finally:
             with self._audio_lock:
                 self._audio_stream = None
-            with suppress(AirhandError, OSError):
-                self._simple("audio", "rx", "off")
+            self._stop_board_rx()
+
+    def _stop_board_rx(self) -> None:
+        """Turns off the board's audio, on the open link only: a closed or lost link never opens again for it."""
+        with self._lock:
+            if self._link is None or self._rx_error is not None or self._restarting.is_set():
+                return
+            with suppress(OSError):
+                self._exchange(("audio", "rx", "off"), REPLY_WAIT_S)
 
     @contextmanager
-    def stream_audio(self, *, source: str = "auto", events: bool = False) -> Iterator[Iterator[AudioClip | LinkEvent]]:
+    def stream_audio(self, *, source: str = "auto", events: bool = False) -> Iterator[AudioStream]:
         """Stream live audio from the phone (A2DP media, HFP call audio) as :class:`AudioClip` chunks.
 
         Each chunk has its ``channel`` (``media`` or ``call``), its arrival time ``at`` and the count of blocks
         ``dropped`` since the stream started. With ``events``, a :class:`LinkEvent` gives the state of each sound
         link at the start and at each change, so that silence and a lost link are not the same.
+        ``AudioStream.close()`` or :meth:`close` ends the iteration from another thread.
         """
         with self._rx_stream(source, events) as (stream, _start_drops):
-            yield _queue_iter(stream.queue)
+            yield AudioStream(stream)
 
     def record(
         self,
@@ -488,7 +525,12 @@ class Dongle:
         self._simple("unpair")
 
     def close(self) -> None:
+        """Releases the port and ends an open audio stream; a closed dongle never opens the port again."""
         with self._lock:
+            self._closed = True
+            with self._audio_lock:
+                if self._audio_stream is not None:
+                    self._audio_stream.stopped.set()
             if self._link is None:
                 return
             if self._drives_host:
@@ -586,6 +628,8 @@ class Dongle:
         raise _refusal(words[0], data)
 
     def _request(self, words: tuple[str, ...], wait_s: float) -> tuple[str, str]:
+        if self._closed:
+            raise DongleLost(f"The dongle is closed; '{words[0]}' was not sent")
         if self._link is None or self._rx_error is not None:
             self._drop_link()
             self.identity = self._connect(wait_s=PORT_WAIT_S)
@@ -853,7 +897,7 @@ class Dongle:
         self._end_audio_stream()
 
 
-def _push_audio_chunk(stream: _AudioStream, clip: AudioClip | LinkEvent) -> None:
+def _push_audio_chunk(stream: _Receiver, clip: AudioClip | LinkEvent) -> None:
     if stream.queue.full():
         with suppress(queue.Empty):
             stream.queue.get_nowait()
@@ -873,16 +917,6 @@ def _drop_count(status: dict[str, str], key: str) -> int:
 
 def _rx_drop_count(status: dict[str, str]) -> int:
     return _drop_count(status, "rx_drop")
-
-
-def _queue_iter(audio_q: queue.Queue[AudioClip | LinkEvent | object]) -> Iterator[AudioClip | LinkEvent]:
-    while True:
-        item = audio_q.get()
-        if item is _STREAM_EOF:
-            raise DongleLost("The dongle link dropped while streaming audio")
-        if isinstance(item, AirhandError):
-            raise item
-        yield item  # type: ignore[misc]
 
 
 def _collect_audio(audio_q: queue.Queue[AudioClip | object], seconds: float, wait_for_audio_s: float) -> AudioClip:

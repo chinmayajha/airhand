@@ -294,3 +294,47 @@ def test_a_second_audio_stream_is_refused_and_the_first_keeps_its_blocks(plugged
         while len(got) < len(pcm):
             got.extend(next(chunks).pcm)
     assert bytes(got) == pcm
+
+
+def _read_in_thread(chunks) -> tuple[threading.Thread, list]:
+    got: list = []
+    reader = threading.Thread(target=lambda: got.extend(chunks), daemon=True)
+    reader.start()
+    return reader, got
+
+
+def test_a_stream_closed_from_another_thread_ends_and_stops_the_board_audio(plugged):
+    fake = plugged(hfp_state="audio")
+    pcm = _sine_pcm(440.0, 16000, 0.02, channels=1)
+    with Dongle(port=fake.port) as dongle:
+        with dongle.stream_audio(source="hfp") as chunks:
+            reader, got = _read_in_thread(chunks)
+            fake.inject_audio(pcm, sample_rate=16000, channels=1, source="hfp")
+            while sum(len(clip.pcm) for clip in got) < len(pcm):
+                time.sleep(0.01)
+            started = time.monotonic()
+            chunks.close()
+            reader.join(timeout=1.0)
+            assert not reader.is_alive()
+            assert time.monotonic() - started < 0.5
+        assert fake.commands[-1] == ("audio", "rx", "off")
+        assert dongle.status()["conn"] == "yes"
+    assert b"".join(clip.pcm for clip in got) == pcm
+
+
+def test_closing_the_dongle_ends_its_stream_and_frees_the_port(plugged):
+    fake = plugged(a2dp_state="streaming")
+    dongle = Dongle(port=fake.port)
+
+    def stream() -> None:
+        with dongle.stream_audio(source="a2dp") as chunks:
+            list(chunks)
+
+    reader = threading.Thread(target=stream, daemon=True)
+    reader.start()
+    assert fake.wait_rx_enabled()
+    dongle.close()
+    reader.join(timeout=1.0)
+    assert not reader.is_alive()
+    with Dongle(port=fake.port) as again:
+        assert again.status()["conn"] == "yes"
