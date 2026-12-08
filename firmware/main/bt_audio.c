@@ -53,12 +53,13 @@ static volatile esp_hf_call_setup_status_t call_setup;
 static bool audio_has_chosen;
 static uint8_t audio_chosen_bda[6];
 
-/* A phone that still holds the link the board dropped at reset ignores the first page, so a failed attempt is tried
- * again until the phone has let the old link go. */
-#define FOLLOW_TRIES    4
-#define FOLLOW_RETRY_US (3 * 1000 * 1000)
+/* A phone that still holds the link the board dropped at reset refuses each page until its supervision timeout ends
+ * that link, which can take 20 s (the default of the Bluetooth specification), so a failed attempt is tried again for
+ * longer than that. */
+#define FOLLOW_WINDOW_US (45LL * 1000 * 1000)
+#define FOLLOW_RETRY_US  (3 * 1000 * 1000)
 static esp_timer_handle_t follow_timer;
-static int follow_tries;
+static int64_t follow_until;
 static uint8_t follow_bda[6];
 static bool follow_a2dp;
 static bool follow_hfp;
@@ -209,11 +210,10 @@ static void parse_sbc_cfg(const esp_a2d_cie_sbc_t *sbc)
 static void follow_connect(bool a2dp, bool hfp)
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
-	bool go = follow_tries > 0;
+	bool go = esp_timer_get_time() < follow_until;
 	esp_bd_addr_t peer;
 
 	if (go) {
-		follow_tries--;
 		memcpy(peer, follow_bda, 6);
 		a2dp = a2dp && a2dp_state == A2DP_IDLE;
 		hfp = hfp && hfp_state == HFP_IDLE;
@@ -234,10 +234,19 @@ static void follow_connect(bool a2dp, bool hfp)
 static void follow_retry(void *arg)
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	/* A page takes radio time from an open voice channel, so the retry waits until the channel closes. */
+	bool on_air = hfp_state == HFP_AUDIO && esp_timer_get_time() < follow_until;
 	bool a2dp = follow_a2dp;
 	bool hfp = follow_hfp;
-	follow_a2dp = follow_hfp = false;
+
+	if (!on_air) {
+		follow_a2dp = follow_hfp = false;
+	}
 	xSemaphoreGive(audio_lock);
+	if (on_air) {
+		esp_timer_start_once(follow_timer, FOLLOW_RETRY_US);
+		return;
+	}
 	follow_connect(a2dp, hfp);
 }
 
@@ -245,7 +254,7 @@ static void follow_retry(void *arg)
 static void follow_failed(const uint8_t bda[6], bool a2dp)
 {
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
-	bool retry = follow_tries > 0 && memcmp(bda, follow_bda, 6) == 0;
+	bool retry = esp_timer_get_time() < follow_until && memcmp(bda, follow_bda, 6) == 0;
 
 	if (retry) {
 		if (a2dp) {
@@ -555,7 +564,7 @@ void bt_audio_follow(const uint8_t bda[6])
 	}
 	xSemaphoreTake(audio_lock, portMAX_DELAY);
 	memcpy(follow_bda, bda, 6);
-	follow_tries = FOLLOW_TRIES;
+	follow_until = esp_timer_get_time() + FOLLOW_WINDOW_US;
 	xSemaphoreGive(audio_lock);
 	follow_connect(true, true);
 }
@@ -690,7 +699,7 @@ void bt_audio_forget(const uint8_t bda[6])
 
 	memcpy(peer, bda, 6);
 	if (memcmp(follow_bda, bda, 6) == 0) {
-		follow_tries = 0;
+		follow_until = 0;
 	}
 	xSemaphoreGive(audio_lock);
 
@@ -717,7 +726,7 @@ int bt_audio_unpair(void)
 	memcpy(cur_a2dp, a2dp_peer, 6);
 	memcpy(cur_hfp, hfp_peer, 6);
 	audio_has_chosen = false;
-	follow_tries = 0;
+	follow_until = 0;
 	xSemaphoreGive(audio_lock);
 
 	if (!started) {
