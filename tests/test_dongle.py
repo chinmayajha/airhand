@@ -158,3 +158,20 @@ def test_the_only_board_without_a_usb_serial_is_opened_by_its_port(plugged, monk
     monkeypatch.setattr(_dongle.list_ports, "comports", lambda: [_port(fake.port, 0x1A86, 0x7523)])
     Dongle().tap(0.5, 0.5)
     assert fake.commands == [("tap", "0.5000", "0.5000")]
+
+
+def test_call_commands_reach_the_dongle_and_the_call_state_follows(plugged):
+    fake = plugged()
+    with Dongle(port=fake.port) as dongle:
+        dongle.assistant()
+        dongle.dial("+15550100")
+        assert dongle.audio_status()["call"] == "outgoing"
+        dongle.tones("12#")
+        dongle.hang_up()
+        assert dongle.audio_status()["call"] == "idle"
+    assert [words[1:] for words in fake.commands if words[0] == "call"] == [
+        ("assistant", "on"),
+        ("dial", "+15550100"),
+        ("tones", "12#"),
+        ("end",),
+    ]

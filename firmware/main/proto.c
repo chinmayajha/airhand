@@ -836,6 +836,38 @@ static const char *cmd_audio(const struct proto_ops *ops, const char *args)
 	return "err bad args";
 }
 
+static const char *cmd_call(const struct proto_ops *ops, const char *args)
+{
+	static const struct {
+		const char *name;
+		enum proto_call cmd;
+		const char *arg_chars;
+	} calls[] = {
+		{"assistant on", CALL_ASSISTANT_ON, NULL}, {"assistant off", CALL_ASSISTANT_OFF, NULL},
+		{"answer", CALL_ANSWER, NULL}, {"end", CALL_END, NULL},
+		{"dial ", CALL_DIAL, "0123456789*#+"}, {"tones ", CALL_TONES, "0123456789*#ABCD"},
+	};
+
+	if (!ops->call) {
+		return "err unsupported call";
+	}
+	for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+		size_t n = strlen(calls[i].name);
+		const char *arg = calls[i].arg_chars ? args + n : NULL;
+
+		if (arg ? strncmp(args, calls[i].name, n) != 0 : strcmp(args, calls[i].name) != 0) {
+			continue;
+		}
+		if (arg && (!*arg || strlen(arg) > CALL_ARG_MAX || arg[strspn(arg, calls[i].arg_chars)])) {
+			return "err bad args";
+		}
+		int err = ops->call(calls[i].cmd, arg);
+
+		return err == -ENOTCONN ? "err not connected" : done(err);
+	}
+	return "err bad args";
+}
+
 static const char *dispatch(const struct proto_ops *ops, const char *verb, char *args)
 {
 	static char data[PROTO_REPLY_MAX];
@@ -877,6 +909,9 @@ static const char *dispatch(const struct proto_ops *ops, const char *verb, char 
 	}
 	if (strcmp(verb, "audio") == 0) {
 		return cmd_audio(ops, args);
+	}
+	if (strcmp(verb, "call") == 0) {
+		return cmd_call(ops, args);
 	}
 	for (size_t i = 0; i < sizeof(report_verbs) / sizeof(report_verbs[0]); i++) {
 		if (strcmp(report_verbs[i].verb, verb) == 0) {

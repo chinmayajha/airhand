@@ -298,3 +298,22 @@ def test_c_audio_frames_flow_concurrently_during_blocking_hold(serve):
         assert bytes(got) == pcm
         # More than the initial 90 ms prebuffer must have looped back while hold() was sleeping.
         assert seen_before_hold_done > 16000 * 2 * 0.25
+
+
+def test_c_call_commands_reach_the_host_and_refuse_a_bad_number(serve):
+    radio = serve()
+    with Dongle(port=radio.port) as dongle:
+        dongle.assistant()
+        assert dongle.audio_status()["hfp"] == "audio"
+        dongle.assistant(False)
+        dongle.dial("+15550100")
+        assert dongle.audio_status()["call"] == "outgoing"
+        dongle.tones("12#")
+        dongle.hang_up()
+        assert dongle.audio_status()["call"] == "idle"
+        dongle.answer()
+        assert dongle.audio_status()["call"] == "active"
+        for refused in (lambda: dongle.dial("12 34"), lambda: dongle.dial("x" * 3), lambda: dongle.tones("9" * 33)):
+            with pytest.raises(Refused) as bad:
+                refused()
+            assert bad.value.reason == "bad args"

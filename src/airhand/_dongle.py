@@ -323,12 +323,32 @@ class Dongle:
         )
 
     def audio_status(self) -> dict[str, str]:
-        """Bluetooth audio state: A2DP sink, HFP hands-free, sample rates and RX/TX status."""
+        """Bluetooth audio state: A2DP sink, HFP hands-free, sample rates, RX/TX status and the call state."""
         return _fields(self._simple_data("audio", "status"))
 
     def sco(self, enabled: bool) -> None:
         """Open or close the HFP SCO voice channel (used to inject microphone audio into the phone)."""
         self._simple("audio", "sco", "on" if enabled else "off")
+
+    def assistant(self, on: bool = True) -> None:
+        """Start or stop the host's voice assistant, as a headset's button does; the host opens the voice channel."""
+        self._simple("call", "assistant", "on" if on else "off")
+
+    def dial(self, number: str) -> None:
+        """Ask the host to call ``number``; ``audio_status()["call"]`` shows how far the call got."""
+        self._simple("call", "dial", number)
+
+    def answer(self) -> None:
+        """Answer the incoming call."""
+        self._simple("call", "answer")
+
+    def hang_up(self) -> None:
+        """End the active call, or reject the incoming one."""
+        self._simple("call", "end")
+
+    def tones(self, digits: str) -> None:
+        """Send keypad tones (0-9, *, #, A-D) into the active call."""
+        self._simple("call", "tones", digits)
 
     @contextmanager
     def _rx_stream(self, source: str) -> Iterator[tuple[_AudioStream, int]]:

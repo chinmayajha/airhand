@@ -11,10 +11,12 @@
 
 #define PROTO_LINE_MAX 256
 #define PROTO_REPLY_MAX 192
+#define CALL_ARG_MAX 32
 #ifndef PROTO_VERSION
 #error "PROTO_VERSION comes from firmware/VERSION"
 #endif
 
+enum proto_call { CALL_ASSISTANT_ON, CALL_ASSISTANT_OFF, CALL_DIAL, CALL_ANSWER, CALL_END, CALL_TONES };
 enum proto_report { REP_KEYS, REP_MOUSE, REP_CONSUMER, REP_POINTER, REP_TOUCH };
 
 enum proto_audio_src {
@@ -68,6 +70,8 @@ struct proto_ops {
 	int (*audio_rx)(enum proto_audio_src src);
 	int (*audio_sco)(bool on);
 	int (*audio_tx_clear)(void);
+	/* A headset command to the host's telephony; arg is the number of CALL_DIAL and the digits of CALL_TONES. */
+	int (*call)(enum proto_call cmd, const char *arg);
 };
 
 /* Runs one line; returns the reply line without its newline. Empty lines get no reply (an empty string). */

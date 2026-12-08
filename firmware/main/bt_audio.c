@@ -47,6 +47,8 @@ static uint8_t a2dp_peer[6];
 static volatile enum hfp_link_state hfp_state;
 static volatile uint32_t hfp_rate = 16000;
 static uint8_t hfp_peer[6];
+static volatile bool call_active;
+static volatile esp_hf_call_setup_status_t call_setup;
 
 static bool audio_has_chosen;
 static uint8_t audio_chosen_bda[6];
@@ -68,6 +70,15 @@ static uint32_t tx_drops;
 static const char *a2dp_name(enum a2dp_link_state s)
 {
 	return s == A2DP_STREAMING ? "streaming" : s == A2DP_CONNECTED ? "connected" : "idle";
+}
+
+static const char *call_name(void)
+{
+	if (call_active) {
+		return "active";
+	}
+	return call_setup == ESP_HF_CALL_SETUP_STATUS_IDLE ? "idle"
+	       : call_setup == ESP_HF_CALL_SETUP_STATUS_INCOMING ? "incoming" : "outgoing";
 }
 
 static const char *hfp_name(enum hfp_link_state s)
@@ -398,6 +409,8 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 			xSemaphoreTake(audio_lock, portMAX_DELAY);
 			if (hfp_state != HFP_IDLE && memcmp(hfp_peer, param->conn_stat.remote_bda, 6) == 0) {
 				hfp_state = HFP_IDLE;
+				call_active = false;
+				call_setup = ESP_HF_CALL_SETUP_STATUS_IDLE;
 				dropped_active = true;
 			}
 			xSemaphoreGive(audio_lock);
@@ -431,6 +444,12 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 			xSemaphoreGive(audio_lock);
 			uart_say("evt hfp=connected");
 		}
+		break;
+	case ESP_HF_CLIENT_CIND_CALL_EVT:
+		call_active = param->call.status == ESP_HF_CALL_STATUS_CALL_IN_PROGRESS;
+		break;
+	case ESP_HF_CLIENT_CIND_CALL_SETUP_EVT:
+		call_setup = param->call_setup.status;
 		break;
 	default:
 		break;
@@ -568,10 +587,10 @@ void bt_audio_status(char *out, size_t len)
 	unsigned long td = (unsigned long)__atomic_load_n(&tx_drops, __ATOMIC_RELAXED);
 
 	snprintf(out, len,
-		 "a2dp=%s a2dp_rate=%lu a2dp_ch=%u hfp=%s hfp_rate=%lu rx=%s tx_ms=%lu rx_drop=%lu tx_drop=%lu peer=%s",
+		 "a2dp=%s a2dp_rate=%lu a2dp_ch=%u hfp=%s hfp_rate=%lu rx=%s tx_ms=%lu rx_drop=%lu tx_drop=%lu peer=%s call=%s",
 		 a2dp_name(a_st), (unsigned long)a2dp_rate, (unsigned int)a2dp_ch,
 		 hfp_name(h_st), (unsigned long)hfp_rate,
-		 rx_name(rx_src), (unsigned long)tx_ms, rd, td, peer);
+		 rx_name(rx_src), (unsigned long)tx_ms, rd, td, peer, call_name());
 }
 
 int bt_audio_rx(enum proto_audio_src src)
@@ -593,6 +612,42 @@ int bt_audio_sco(bool on)
 	}
 	esp_err_t err = on ? esp_hf_client_connect_audio(peer) : esp_hf_client_disconnect_audio(peer);
 
+	return err == ESP_OK ? 0 : -EIO;
+}
+
+int bt_audio_call(enum proto_call cmd, const char *arg)
+{
+	xSemaphoreTake(audio_lock, portMAX_DELAY);
+	bool connected = audio_started && hfp_state != HFP_IDLE;
+	xSemaphoreGive(audio_lock);
+
+	if (!connected) {
+		return -ENOTCONN;
+	}
+	esp_err_t err = ESP_OK;
+
+	switch (cmd) {
+	case CALL_ASSISTANT_ON:
+		err = esp_hf_client_start_voice_recognition();
+		break;
+	case CALL_ASSISTANT_OFF:
+		err = esp_hf_client_stop_voice_recognition();
+		break;
+	case CALL_DIAL:
+		err = esp_hf_client_dial(arg);
+		break;
+	case CALL_ANSWER:
+		err = esp_hf_client_answer_call();
+		break;
+	case CALL_END:
+		err = esp_hf_client_reject_call();
+		break;
+	case CALL_TONES:
+		for (; *arg && err == ESP_OK; arg++) {
+			err = esp_hf_client_send_dtmf(*arg);
+		}
+		break;
+	}
 	return err == ESP_OK ? 0 : -EIO;
 }
 
