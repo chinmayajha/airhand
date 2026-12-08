@@ -30,7 +30,7 @@ class FakeDongle:
         swallow: Iterable[str] = (),
         silent_after: int | None = None,
         echo: bool = False,
-        firmware: str = f"{FIRMWARE} 0.2.0",
+        firmware: str = f"{FIRMWARE} 0.2.2",
         mode: str = "pointer",
         hosts: Iterable[tuple[str, str]] = (),
         a2dp_state: str = "connected",
@@ -78,7 +78,7 @@ class FakeDongle:
         return self._rx_enabled.wait(timeout)
 
     def inject_audio(self, pcm: bytes, *, sample_rate: int = 16000, channels: int = 1, source: str = "hfp") -> None:
-        """Sends binary audio frames from the fake dongle to the client as if arriving from the phone."""
+        """Sends audio frames to the client as if from the phone: PCM for ``hfp``, an SBC stream for ``a2dp``."""
         chan = CHAN_A2DP_RX if source == "a2dp" else CHAN_HFP_RX
         for offset in range(0, len(pcm), 512):
             frame = encode_frame(chan, sample_rate, channels, pcm[offset : offset + 512])

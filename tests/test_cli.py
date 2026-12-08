@@ -28,7 +28,7 @@ def test_cli_audio_status_record_and_play(plugged, tmp_path, capsys):
 
     def feeder():
         fake.wait_rx_enabled(timeout=1.0)
-        fake.inject_audio(pcm, sample_rate=16000, channels=1, source="a2dp")
+        fake.inject_audio(pcm, sample_rate=16000, channels=1, source="hfp")
 
     t = threading.Thread(target=feeder, daemon=True)
     t.start()

@@ -58,19 +58,6 @@ size_t frame_encode(uint8_t *out, size_t out_cap, uint8_t chan, uint8_t meta, co
 	return total;
 }
 
-size_t audio_downmix_2x(const int16_t *in_stereo, size_t stereo_frames, int16_t *out_mono)
-{
-	size_t out_n = stereo_frames / 2u;
-
-	for (size_t i = 0; i < out_n; i++) {
-		size_t base = i * 4u;
-		int32_t sum = (int32_t)in_stereo[base] + in_stereo[base + 1] + in_stereo[base + 2] + in_stereo[base + 3];
-
-		out_mono[i] = (int16_t)(sum / 4);
-	}
-	return out_n;
-}
-
 void frame_demux_init(struct frame_demux *d, frame_line_cb on_line, frame_audio_cb on_frame, void *ctx)
 {
 	memset(d, 0, sizeof(*d));
@@ -81,7 +68,7 @@ void frame_demux_init(struct frame_demux *d, frame_line_cb on_line, frame_audio_
 
 static bool valid_chan(uint8_t chan)
 {
-	return chan >= FRAME_CHAN_A2DP_RX && chan <= FRAME_CHAN_HFP_TX;
+	return chan >= FRAME_CHAN_HFP_RX && chan <= FRAME_CHAN_A2DP_RX;
 }
 
 static void handle_text_byte(struct frame_demux *d, uint8_t b)

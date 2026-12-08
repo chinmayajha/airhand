@@ -4,11 +4,22 @@ import struct
 import threading
 import time
 import wave
+from pathlib import Path
 
 import pytest
 
-from airhand import AudioClip, Dongle, DongleLost, HostUnavailable, Refused, _dongle
+from airhand import AudioClip, Dongle, DongleLost, HostUnavailable, Refused, WrongFirmware
 from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame
+
+DATA = Path(__file__).parent / "data"
+MEDIA_SBC = (DATA / "media.sbc").read_bytes()  # ffmpeg -c:a sbc of a voice and a tone, stereo at 44.1 kHz
+MEDIA = AudioClip.from_wav(DATA / "media.wav")  # ffmpeg's own decode of media.sbc
+JOINT_SBC = (DATA / "media_joint.sbc").read_bytes()  # the same sound at 128 kbit/s, joint stereo
+JOINT = AudioClip.from_wav(DATA / "media_joint.wav")
+
+
+def _samples(pcm: bytes) -> tuple[int, ...]:
+    return struct.unpack(f"<{len(pcm) // 2}h", pcm)
 
 
 def _sine_pcm(freq_hz: float, sample_rate: int, duration_s: float, channels: int = 1) -> bytes:
@@ -80,9 +91,9 @@ def test_audio_clip_wav_roundtrip_and_resample(tmp_path):
     assert len(down.pcm) % 2 == 0
 
 
-def test_audio_status_and_record_from_phone(plugged):
+@pytest.mark.parametrize(("stream", "decoded"), [(MEDIA_SBC, MEDIA), (JOINT_SBC, JOINT)], ids=["stereo", "joint"])
+def test_audio_status_and_record_from_phone(plugged, stream, decoded):
     fake = plugged(a2dp_state="streaming", a2dp_rate=44100, hfp_state="connected", hfp_rate=16000)
-    pcm = _sine_pcm(1000.0, 22050, 0.05, channels=1)
     with Dongle(port=fake.port) as dongle:
         st = dongle.audio_status()
         assert st["a2dp"] == "streaming"
@@ -90,17 +101,36 @@ def test_audio_status_and_record_from_phone(plugged):
 
         def feeder():
             fake.wait_rx_enabled(timeout=1.0)
-            fake.inject_audio(pcm, sample_rate=22050, channels=1, source="a2dp")
+            fake.inject_audio(stream, sample_rate=44100, channels=2, source="a2dp")
 
         t = threading.Thread(target=feeder, daemon=True)
         t.start()
-        clip = dongle.record(0.05, source="a2dp")
+        clip = dongle.record(decoded.duration_s, source="a2dp")
         t.join(timeout=1.0)
 
-    assert clip.sample_rate == 22050
-    assert clip.channels == 1
-    assert clip.pcm == pcm
+    assert (clip.sample_rate, clip.channels, len(clip.pcm)) == (44100, 2, len(decoded.pcm))
+    assert max(abs(a - b) for a, b in zip(_samples(clip.pcm), _samples(decoded.pcm), strict=True)) <= 4
     assert ("audio", "rx", "off") in fake.commands
+
+
+def test_record_skips_a_false_media_frame_start(plugged):
+    fake = plugged(a2dp_state="streaming", a2dp_rate=44100)
+    frame_len = len(MEDIA_SBC) // 103
+    false_start = MEDIA_SBC[:3] + bytes([MEDIA_SBC[3] ^ 0xFF])
+    stream = MEDIA_SBC[: 3 * frame_len] + false_start + MEDIA_SBC[3 * frame_len :]
+    with Dongle(port=fake.port) as dongle:
+
+        def feeder():
+            fake.wait_rx_enabled(timeout=1.0)
+            fake.inject_audio(stream, sample_rate=44100, channels=2, source="a2dp")
+
+        t = threading.Thread(target=feeder, daemon=True)
+        t.start()
+        clip = dongle.record(MEDIA.duration_s, source="a2dp")
+        t.join(timeout=1.0)
+
+    assert len(clip.pcm) == len(MEDIA.pcm)
+    assert max(abs(a - b) for a, b in zip(_samples(clip.pcm), _samples(MEDIA.pcm), strict=True)) <= 4
 
 
 def test_record_returns_empty_clip_when_phone_is_silent(plugged):
@@ -112,9 +142,9 @@ def test_record_returns_empty_clip_when_phone_is_silent(plugged):
 
 def test_hid_commands_work_concurrently_during_audio_stream(plugged):
     fake = plugged(a2dp_state="streaming")
-    pcm = _sine_pcm(440.0, 22050, 0.02, channels=1)
-    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="a2dp") as chunks:
-        fake.inject_audio(pcm, sample_rate=22050, channels=1, source="a2dp")
+    pcm = _sine_pcm(440.0, 16000, 0.02, channels=1)
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="hfp") as chunks:
+        fake.inject_audio(pcm, sample_rate=16000, channels=1, source="hfp")
         dongle.tap(0.5, 0.5)
         dongle.key("enter")
         got = bytearray()
@@ -156,6 +186,12 @@ def test_play_refuses_when_hfp_is_not_connected(plugged):
         dongle.play(clip)
 
 
+def test_media_sound_from_older_firmware_is_refused_with_the_fix(plugged):
+    fake = plugged(firmware="airhand 0.2.1", a2dp_state="streaming")
+    with Dongle(port=fake.port) as dongle, pytest.raises(WrongFirmware, match="airhand setup"):
+        dongle.record(0.05, source="a2dp")
+
+
 def test_bad_audio_source_is_refused(plugged):
     fake = plugged()
     with Dongle(port=fake.port) as dongle, pytest.raises(Refused):
@@ -182,22 +218,22 @@ def test_record_raises_dongle_lost_when_unplugged(plugged):
         assert time.monotonic() - started < 1.0
 
 
-def test_record_reports_host_and_firmware_drops(plugged, monkeypatch):
-    fake = plugged(a2dp_state="streaming")
-    monkeypatch.setattr(_dongle, "AUDIO_QUEUE_MAX", 2)
+def test_record_reports_the_drops_the_board_counted(plugged):
+    fake = plugged(hfp_state="audio", hfp_rate=16000)
     chunk = b"\x01\x02" * 160
 
     with Dongle(port=fake.port) as dongle:
 
-        def flood():
+        def feeder():
             fake.wait_rx_enabled(timeout=1.0)
             fake.rx_drops += 3
             for _ in range(5):
-                fake.inject_audio(chunk, sample_rate=16000, channels=1, source="a2dp")
+                fake.inject_audio(chunk, sample_rate=16000, channels=1, source="hfp")
 
-        t = threading.Thread(target=flood, daemon=True)
+        t = threading.Thread(target=feeder, daemon=True)
         t.start()
-        clip = dongle.record(0.04, source="a2dp")
+        clip = dongle.record(0.04, source="hfp")
         t.join(timeout=1.0)
 
-    assert clip.dropped >= 3
+    assert clip.pcm
+    assert clip.dropped == 3

@@ -16,7 +16,7 @@ SYNC1 = 0xFE
 MAX_PAYLOAD = 1024
 LINE_MAX = 256
 
-CHAN_A2DP_RX = 1
+CHAN_A2DP_RX = 4  # SBC frames as the phone sent them; 1 was decoded PCM up to firmware 0.2.1
 CHAN_HFP_RX = 2
 CHAN_HFP_TX = 3
 VALID_CHANS = frozenset({CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX})

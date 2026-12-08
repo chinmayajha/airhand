@@ -9,13 +9,14 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from serial import Serial
 from serial.tools import list_ports
 
 from airhand._frame import CHAN_A2DP_RX, CHAN_HFP_RX, CHAN_HFP_TX, AudioClip, StreamDemux, encode_frame
+from airhand._sbc import SbcDecoder
 
 FIRMWARE = "airhand"
 # The USB-UART bridges of ESP32 boards, by USB vendor and product ID.
@@ -27,6 +28,7 @@ BRIDGES = {
 }
 # A client works with firmware of its own minor series; until 1.0.0 a minor release may change the protocol.
 FIRMWARE_SERIES = "0.2"
+MEDIA_FRAMES_SINCE = (0, 2, 2)  # older firmware sent decoded media sound on another frame channel
 BAUDRATE = 921600
 REPLY_WAIT_S = 2.0
 TYPE_WAIT_PER_CHAR_S = 0.05
@@ -170,6 +172,7 @@ def _host_entry(data: str) -> tuple[str, str]:
 class _AudioStream:
     queue: queue.Queue[AudioClip | object]
     dropped: int = 0
+    media: SbcDecoder = field(default_factory=SbcDecoder)
 
 
 def _open_serial(port: str, *, baudrate: int = BAUDRATE, timeout: float = POLL_S) -> Serial:
@@ -353,6 +356,9 @@ class Dongle:
     @contextmanager
     def _rx_stream(self, source: str) -> Iterator[tuple[_AudioStream, int]]:
         _validate_audio_source(source)
+        running = self.identity.split()[1]
+        if source != "hfp" and tuple(map(int, running.split("."))) < MEDIA_FRAMES_SINCE:
+            raise WrongFirmware(f"Firmware {running} sends media sound in an older form. Run: airhand setup")
         start_drops = _rx_drop_count(self.audio_status())
         stream = _AudioStream(queue.Queue(maxsize=AUDIO_QUEUE_MAX))
         with self._audio_lock:
@@ -368,7 +374,7 @@ class Dongle:
 
     @contextmanager
     def stream_audio(self, *, source: str = "auto") -> Iterator[Iterator[AudioClip]]:
-        """Stream live mono audio from the phone (A2DP media and/or HFP call audio) as :class:`AudioClip` chunks."""
+        """Stream live audio from the phone (A2DP media, HFP call audio) as :class:`AudioClip` chunks."""
         with self._rx_stream(source) as (stream, _start_drops):
             yield _queue_iter(stream.queue)
 
@@ -379,7 +385,7 @@ class Dongle:
         source: str = "auto",
         wait_for_audio_s: float = 5.0,
     ) -> AudioClip:
-        """Capture ``seconds`` of mono audio from the phone; returns an empty clip if the phone stayed silent."""
+        """Capture ``seconds`` of audio from the phone; returns an empty clip if the phone stayed silent."""
         if seconds <= 0:
             raise ValueError("seconds must be positive")
         with self._rx_stream(source) as (stream, start_drops):
@@ -670,8 +676,11 @@ class Dongle:
             return
         with self._audio_lock:
             stream = self._audio_stream
-            if stream is not None:
-                _push_audio_chunk(stream, AudioClip(payload, sample_rate=sample_rate, channels=channels))
+            if stream is None:
+                return
+            clips = stream.media.feed(payload) if chan == CHAN_A2DP_RX else [AudioClip(payload, sample_rate, channels)]
+            for clip in clips:
+                _push_audio_chunk(stream, clip)
 
     def _end_audio_stream(self) -> None:
         with self._audio_lock:

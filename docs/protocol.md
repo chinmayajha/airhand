@@ -44,20 +44,25 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `host` | `<index>` | Replies `ok addr=<addr> name=<name>`. |
 | `use` | `<addr\|any>` | Restricts BLE HID and Classic audio connections to one paired host, or `any`. |
 | `unpair` | | Forgets every paired BLE and Classic Bluetooth host. |
-| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp tx_ms=<ms> rx_drop=<n> tx_drop=<n> peer=<addr\|none>`. |
-| `audio rx` | `<off\|auto\|a2dp\|hfp>` | Starts or stops streaming phone audio back to the host as mono binary frames. Stereo A2DP is downmixed 2:1 (44.1→22.05 kHz, 48→24 kHz) to keep 921600 baud well below saturation. |
+| `audio status` | | Replies `ok a2dp=idle\|connected\|streaming a2dp_rate=<hz> a2dp_ch=<1\|2> hfp=idle\|connected\|audio hfp_rate=<hz> rx=off\|auto\|a2dp\|hfp tx_ms=<ms> rx_drop=<n> tx_drop=<n> peer=<addr\|none> call=idle\|incoming\|outgoing\|active`. |
+| `audio rx` | `<off\|auto\|a2dp\|hfp>` | Starts or stops streaming phone audio back to the host as binary frames. A2DP media goes out as the phone's own SBC frames (44.1 or 48 kHz, at most 345 kbit/s, which 921600 baud carries; decoded PCM would not fit). HFP call audio goes out as mono PCM. |
 | `audio sco` | `<on\|off>` | Opens or closes the HFP SCO voice channel to the connected phone. Replies `err not connected` if HFP is idle. |
 | `audio tx clear` | | Discards queued outgoing HFP microphone PCM on the dongle. |
+| `call assistant` | `<on\|off>` | Starts or stops the phone's voice assistant, as a headset button does. The phone then opens the voice channel itself. |
+| `call dial` | `<number>` | Asks the phone to call the number (digits, `*`, `#`, `+`). |
+| `call answer` | | Answers the incoming call. |
+| `call end` | | Ends the active call or rejects the incoming one. |
+| `call tones` | `<digits>` | Sends keypad tones (0-9, `*`, `#`, A-D) into the active call. Every `call` command replies `err not connected` if HFP is idle. |
 
 ## Binary audio frames
 
 ```
 Byte 0:         0xFF (sync 0, invalid in UTF-8)
 Byte 1:         0xFE (sync 1, invalid in UTF-8)
-Byte 2:         chan (1 = A2DP RX, 2 = HFP RX, 3 = HFP TX)
+Byte 2:         chan (2 = HFP RX, 3 = HFP TX, 4 = A2DP RX as SBC frames; 1 was A2DP RX as PCM up to 0.2.1)
 Byte 3:         meta (bits 0..3 = rate code, bit 4 = stereo flag)
 Bytes 4..5:     uint16 little-endian payload length (0..1024)
-Bytes 6..6+N-1: signed 16-bit little-endian PCM samples
+Bytes 6..6+N-1: signed 16-bit little-endian PCM samples (chan 4: SBC frames)
 Byte 6+N:       CRC-8/SMBUS (poly 0x07, init 0x00) over bytes 2..6+N-1
 ```
 
