@@ -648,11 +648,7 @@ class Dongle:
         raise _refusal(words[0], data)
 
     def _request(self, words: tuple[str, ...], wait_s: float) -> tuple[str, str]:
-        if self._closed:
-            raise DongleLost(f"The dongle is closed; '{words[0]}' was not sent")
-        if self._link is None or self._rx_error is not None:
-            self._drop_link()
-            self.identity = self._connect(wait_s=PORT_WAIT_S)
+        self._ensure_link(words[0])
         if self._restarting.is_set():
             self._recover_restart()
         try:
@@ -669,6 +665,13 @@ class Dongle:
             self._drop_link()
             raise DongleLost(f"The dongle stopped answering during '{words[0]}'; it was not resent")
         return reply
+
+    def _ensure_link(self, command: str) -> None:
+        if self._closed:
+            raise DongleLost(f"The dongle is closed; '{command}' was not sent")
+        if self._link is None or self._rx_error is not None:
+            self._drop_link()
+            self.identity = self._connect(wait_s=PORT_WAIT_S)
 
     def _recover_restart(self) -> None:
         deadline = time.monotonic() + RESTART_WAIT_S
