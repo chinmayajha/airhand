@@ -217,10 +217,13 @@ class AudioClip:
             raise ValueError(f"channels must be 1 or 2, got {channels}")
         if sample_rate == self.sample_rate and channels == self.channels:
             return self
-        mono = _to_mono(self.pcm, self.channels)
-        out = _resample_mono(mono, self.sample_rate, sample_rate)
-        if channels == 2:
-            out = _mono_to_stereo(out)
+        samples = _unpack_samples(self.pcm)
+        if channels == self.channels:
+            tracks = [samples[i::channels] for i in range(channels)]
+        else:
+            tracks = [_to_mono(samples, self.channels)] * channels
+        tracks = [_resample_mono(track, self.sample_rate, sample_rate) for track in tracks]
+        out = array.array("h", (sample for frame in zip(*tracks, strict=True) for sample in frame))
         return AudioClip(_pack_samples(out), sample_rate, channels)
 
 
@@ -239,19 +242,10 @@ def _pack_samples(samples: array.array) -> bytes:
     return samples.tobytes()
 
 
-def _to_mono(pcm: bytes, channels: int) -> array.array:
-    samples = _unpack_samples(pcm)
+def _to_mono(samples: array.array, channels: int) -> array.array:
     if channels == 1:
         return samples
     return array.array("h", ((samples[i] + samples[i + 1]) // 2 for i in range(0, len(samples), 2)))
-
-
-def _mono_to_stereo(samples: array.array) -> array.array:
-    out = array.array("h")
-    for s in samples:
-        out.append(s)
-        out.append(s)
-    return out
 
 
 def _resample_mono(samples: array.array, src_rate: int, dst_rate: int) -> array.array:
