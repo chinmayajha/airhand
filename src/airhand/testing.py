@@ -282,14 +282,12 @@ class FakeDongle:
         return self._stuck_on or self.chosen or (addresses[0] if addresses else None)
 
     def _use_reply(self, arg: str, addresses: list[str]) -> str:
-        if arg == "new":
-            self.chosen = None
-            return "ok"
-        if arg != "any" and arg.upper() not in addresses:
+        if arg not in ("any", "new") and arg.upper() not in addresses:
             return "err unknown host"
         leaving = self._connected_host(addresses)
-        self.chosen = None if arg == "any" else arg.upper()
-        if self.drop_sticks and leaving not in (None, self.chosen):
+        self.chosen = None if arg in ("any", "new") else arg.upper()
+        # "use any" keeps the connected host; "use new" drops it as a switch does.
+        if self.drop_sticks and arg != "any" and leaving not in (None, self.chosen):
             self._stuck_on = leaving
             self._later(self.guard_after_s, self._guard)
         return "ok"
