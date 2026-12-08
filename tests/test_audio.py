@@ -268,3 +268,16 @@ def test_record_reports_the_drops_the_board_counted(plugged):
 
     assert clip.pcm
     assert clip.dropped == 3
+
+
+def test_a_second_audio_stream_is_refused_and_the_first_keeps_its_blocks(plugged):
+    fake = plugged(hfp_state="audio")
+    pcm = _sine_pcm(440.0, 16000, 0.02, channels=1)
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="hfp") as chunks:
+        with pytest.raises(Refused, match="An audio stream is open"):
+            dongle.record(0.05, source="hfp")
+        fake.inject_audio(pcm, sample_rate=16000, channels=1, source="hfp")
+        got = bytearray()
+        while len(got) < len(pcm):
+            got.extend(next(chunks).pcm)
+    assert bytes(got) == pcm

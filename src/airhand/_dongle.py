@@ -398,6 +398,8 @@ class Dongle:
             for key, link in SOUND_LINKS.items():
                 stream.queue.put_nowait(LinkEvent(link, status.get(key, "idle"), time.monotonic()))
         with self._audio_lock:
+            if self._audio_stream is not None:
+                raise Refused("An audio stream is open: read its blocks instead of opening a second stream", "busy")
             self._audio_stream = stream
         try:
             self._simple("audio", "rx", source)
