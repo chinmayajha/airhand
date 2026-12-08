@@ -681,7 +681,10 @@ class Dongle:
                 return
         # The boot ROM talks at another baud rate, and its bytes can look like the start of an audio frame.
         self._drop_link()
-        self.identity = self._connect(wait_s=PORT_WAIT_S)
+        try:
+            self.identity = self._connect(wait_s=PORT_WAIT_S)
+        except WrongFirmware as exc:
+            raise DongleLost("The board did not answer after it restarted: unplug it and plug it in") from exc
         self._count_restart()
 
     def _count_restart(self) -> None:
