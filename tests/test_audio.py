@@ -221,6 +221,7 @@ def test_play_names_a_voice_channel_that_the_host_did_not_open(plugged):
         dongle.play(clip, wait_s=0.3)
 
     assert refusal.value.reason == "no voice channel"
+    assert ("audio", "sco", "off") in fake.commands
 
 
 def test_play_refuses_when_hfp_is_not_connected(plugged):

@@ -503,13 +503,22 @@ class Dongle:
         Returns the count of audio frames that the board had no room for; 0 does not prove that the phone got them.
         """
         clip = _coerce_clip(audio, sample_rate)
-        status, opened_sco = self._prepare_hfp_tx(open_sco, wait_s)
-        mono = clip.resampled(int(status.get("hfp_rate", "16000")), channels=1)
+        restarts = self.restarts
+        status = self._hfp_status()
+        opened_sco = open_sco and status.get("hfp") != "audio"
+        if opened_sco:
+            self.sco(True)
         try:
-            self._send_audio_frames(mono)
-            return max(0, _drop_count(self.audio_status(), "tx_drop") - _drop_count(status, "tx_drop"))
+            if status.get("hfp") != "audio":
+                status = self._wait_sco_active(wait_s)
+            mono = clip.resampled(int(status.get("hfp_rate", "16000")), channels=1)
+            self._send_audio_frames(mono, restarts)
+            after = self.audio_status()
+            self._raise_if_restarted(restarts)
+            return max(0, _drop_count(after, "tx_drop") - _drop_count(status, "tx_drop"))
         finally:
-            if opened_sco and not keep_open:
+            # A restart closed the voice channel and reset the board's counts.
+            if opened_sco and not keep_open and not self._restarted_since(restarts):
                 with suppress(AirhandError, OSError):
                     self.sco(False)
 
@@ -540,21 +549,21 @@ class Dongle:
                     log.debug("reset on close failed: %s", exc)
             self._drop_link()
 
-    def _prepare_hfp_tx(self, open_sco: bool, wait_s: float) -> tuple[dict[str, str], bool]:
+    def _hfp_status(self) -> dict[str, str]:
         st = self.audio_status()
-        hfp = st.get("hfp", "idle")
-        if hfp == "idle":
+        if st.get("hfp", "idle") == "idle":
             raise HostUnavailable(
                 "No host is connected for Bluetooth HFP audio: pair and connect the phone as a headset",
                 "not connected",
             )
-        opened = False
-        if hfp != "audio":
-            if open_sco:
-                self.sco(True)
-                opened = True
-            st = self._wait_sco_active(wait_s)
-        return st, opened
+        return st
+
+    def _restarted_since(self, restarts: int) -> bool:
+        return self._restarting.is_set() or self.restarts != restarts
+
+    def _raise_if_restarted(self, restarts: int) -> None:
+        if self._restarted_since(restarts):
+            raise BoardRestarted("The board restarted during 'play'; the rest of the sound was not sent")
 
     def _wait_sco_active(self, wait_s: float) -> dict[str, str]:
         deadline = time.monotonic() + wait_s
@@ -571,12 +580,13 @@ class Dongle:
         except (AirhandError, OSError):
             return 0
 
-    def _send_audio_frames(self, clip: AudioClip) -> None:
+    def _send_audio_frames(self, clip: AudioClip, restarts: int) -> None:
         chunk_bytes = TX_CHUNK_SAMPLES * 2
         bytes_per_s = clip.sample_rate * 2
         start = time.monotonic()
         sent = 0
         for offset in range(0, len(clip.pcm), chunk_bytes):
+            self._raise_if_restarted(restarts)
             payload = clip.pcm[offset : offset + chunk_bytes]
             frame = encode_frame(CHAN_HFP_TX, clip.sample_rate, 1, payload)
             self._write_raw(frame)
@@ -590,14 +600,20 @@ class Dongle:
 
     def _write_raw(self, data: bytes) -> None:
         with self._tx_lock:
-            if self._link is None:
+            link = self._link
+            if link is None:
                 raise DongleLost("The dongle link is closed")
             try:
-                self._link.write(data)
-                self._link.flush()
+                link.write(data)
+                link.flush()
+                return
             except OSError as exc:
+                error = exc
+        # _lock comes before _tx_lock everywhere, and a request in progress may use the link.
+        with self._lock:
+            if self._link is link:
                 self._drop_link()
-                raise DongleLost(f"The dongle link dropped during audio write: {exc}") from exc
+        raise DongleLost(f"The dongle link dropped during audio write: {error}") from error
 
     def _simple_data(self, *words: str) -> str:
         with self._lock:
