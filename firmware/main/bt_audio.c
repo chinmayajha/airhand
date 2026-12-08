@@ -456,11 +456,16 @@ static void hf_client_cb(esp_hf_client_cb_event_t event, esp_hf_client_cb_param_
 			uart_say("evt hfp=audio rate=%lu", (unsigned long)rate);
 		} else if (param->audio_stat.state == ESP_HF_CLIENT_AUDIO_STATE_DISCONNECTED) {
 			xSemaphoreTake(audio_lock, portMAX_DELAY);
-			if (hfp_state == HFP_AUDIO) {
+			bool was_audio = hfp_state == HFP_AUDIO;
+
+			if (was_audio) {
 				hfp_state = HFP_CONNECTED;
 			}
 			xSemaphoreGive(audio_lock);
-			uart_say("evt hfp=connected");
+			/* The event also comes with no open voice channel, as after the hands-free link went idle. */
+			if (was_audio) {
+				uart_say("evt hfp=connected");
+			}
 		}
 		break;
 	case ESP_HF_CLIENT_CIND_CALL_EVT:
