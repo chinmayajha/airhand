@@ -700,6 +700,9 @@ static const char *done(int err)
 	if (!err) {
 		return "ok";
 	}
+	if (err == -EBUSY) {
+		return "err stuck";
+	}
 	snprintf(data, sizeof(data), "err failed %d", err);
 	return data;
 }

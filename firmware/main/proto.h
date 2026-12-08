@@ -61,7 +61,8 @@ struct proto_ops {
 	const char *chip_id;
 	int hid_init_err;
 	void (*hosts)(struct proto_hosts *out);
-	/* Lets only list[index] of hosts() connect and drops any other; -1 lets every paired host connect again. */
+	/* Lets only list[index] of hosts() connect and drops any other; -1 lets every paired host connect again.
+	 * use and pair give -EBUSY while a host that the board dropped never left. */
 	int (*use)(int index);
 	int (*pair)(void);
 	int (*forget)(int index);

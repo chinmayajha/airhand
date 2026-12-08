@@ -214,11 +214,14 @@ def test_a_switch_that_the_guard_cannot_finish_says_why(plugged, behaviour, reas
     assert (unavailable.value.reason, dongle.restarts) == (reason, restarts)
 
 
-def test_a_pairing_that_the_board_cannot_start_says_why(plugged):
+def test_a_pairing_that_the_board_cannot_start_says_why_and_so_does_each_switch_after_it(plugged):
     fake = plugged(hosts=HOSTS, drop_sticks=True, guard_restarts=False)
-    with pytest.raises(HostUnavailable) as unavailable:
-        Dongle(port=fake.port).pair(wait_s=5)
-    assert unavailable.value.reason == "stuck"
+    dongle = Dongle(port=fake.port)
+    with pytest.raises(HostUnavailable) as pairing:
+        dongle.pair(wait_s=5)
+    with pytest.raises(HostUnavailable) as switch:
+        dongle.use("Tablet", wait_s=5)
+    assert (pairing.value.reason, switch.value.reason) == ("stuck", "stuck")
 
 
 def test_a_board_that_does_not_come_back_from_its_restart_is_reported_lost(plugged):
