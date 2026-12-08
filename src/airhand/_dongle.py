@@ -368,12 +368,7 @@ class Dongle:
         deadline = time.monotonic() + wait_s
         restarts = self.restarts
         while time.monotonic() < deadline:
-            if self._stuck.is_set():
-                raise HostUnavailable(
-                    f"The board could not drop the old host, so {target.name or target.address} cannot connect: "
-                    "unplug the board and plug it in",
-                    "stuck",
-                )
+            self._raise_if_stuck(f"{target.name or target.address} cannot connect")
             with suppress(BoardRestarted):
                 linked = int(self.status().get("sec", "0")) >= 2
                 if linked and any(h.connected and h.address == target.address for h in self.hosts()):
@@ -384,13 +379,21 @@ class Dongle:
             time.sleep(POLL_S)
         return False
 
+    def _raise_if_stuck(self, effect: str) -> None:
+        if self._stuck.is_set():
+            raise HostUnavailable(
+                f"The board could not drop the old host, so {effect}: unplug the board and plug it in", "stuck"
+            )
+
     def pair(self, wait_s: float = 120.0) -> Host:
         """Turn away every paired host until a new one pairs, and let only that one connect."""
         known = {h.address for h in self.hosts()}
+        self._stuck.clear()
         with self._lock:
             self._host_request("use", "new")
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
+            self._raise_if_stuck("no new host can pair")
             with suppress(BoardRestarted):
                 new = next((h for h in self.hosts() if h.connected and h.address not in known), None)
                 if new and int(self.status().get("sec", "0")) >= 2:
