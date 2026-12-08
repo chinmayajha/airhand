@@ -155,13 +155,13 @@ class SbcDecoder:
     def __init__(self) -> None:
         self._pending = bytearray()
         self._history: dict[int, np.ndarray] = {}
+        self._shape: tuple[int, int] | None = None
 
     def feed(self, data: bytes) -> list[AudioClip]:
         """Decodes what ``data`` completes; a change of rate or channel count starts a new clip."""
         self._pending.extend(data)
         clips: list[AudioClip] = []
         run: list[np.ndarray] = []
-        shape: tuple[int, int] | None = None
         at = 0
         while (header := self._header(at)) is not None:
             if header is False:
@@ -174,16 +174,18 @@ class SbcDecoder:
             if not _crc_ok(frame, mode, channels):
                 at += 1
                 continue
-            if shape not in (None, (rate, channels)):
-                clips.append(self._synthesize(run, *shape))
-                run = []
+            if self._shape not in (None, (rate, channels)):
+                # The filter history of the old stream must not start the new one, also across calls.
+                if run:
+                    clips.append(self._synthesize(run, *self._shape))
+                    run = []
                 self._history.clear()
-            shape = (rate, channels)
+            self._shape = (rate, channels)
             run.append(_subband_samples(frame, mode, blocks, channels, rate_code, snr))
             at += length
         del self._pending[:at]
-        if run and shape:
-            clips.append(self._synthesize(run, *shape))
+        if run and self._shape:
+            clips.append(self._synthesize(run, *self._shape))
         return clips
 
     def _header(self, at: int) -> tuple[int, int, int, int, int, int, bool] | bool | None:
