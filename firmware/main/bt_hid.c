@@ -132,6 +132,7 @@ static struct peer_name saved_names[PROTO_HOSTS_MAX];
 
 static esp_timer_handle_t drop_timer;
 static uint16_t dropping_conn = NO_CONN;
+static int64_t drop_deadline_us;
 static uint32_t link_timeout_ms;
 static bool guard_boot;
 
@@ -306,11 +307,17 @@ static void request_fast_interval(const uint8_t bda[6])
 /* Call with state_lock held, before the board asks the controller to drop the active host. */
 static void watch_drop(void)
 {
+	/* A second request for the same drop must not move its deadline: the guard would never fire. */
+	if (dropping_conn == active_conn) {
+		return;
+	}
 	uint32_t ms = (link_timeout_ms ? link_timeout_ms : LE_TIMEOUT_MAX_MS) + DROP_MARGIN_MS;
+	uint64_t us = (uint64_t)(ms < DROP_MIN_MS ? DROP_MIN_MS : ms) * 1000u;
 
 	dropping_conn = active_conn;
+	drop_deadline_us = esp_timer_get_time() + (int64_t)us;
 	esp_timer_stop(drop_timer);
-	esp_timer_start_once(drop_timer, (uint64_t)(ms < DROP_MIN_MS ? DROP_MIN_MS : ms) * 1000u);
+	esp_timer_start_once(drop_timer, us);
 }
 
 /* The controller never ended the drop, so no host can connect until a restart. */
@@ -318,8 +325,10 @@ static void drop_stuck(void *arg)
 {
 	(void)arg;
 	xSemaphoreTake(state_lock, portMAX_DELAY);
-	bool stuck = dropping_conn != NO_CONN;
-	bool restart = stuck && !(guard_boot && esp_timer_get_time() < GUARD_QUIET_US);
+	int64_t now = esp_timer_get_time();
+	/* A callback that waited for the lock while a later drop started belongs to the earlier drop. */
+	bool stuck = dropping_conn != NO_CONN && now >= drop_deadline_us;
+	bool restart = stuck && !(guard_boot && now < GUARD_QUIET_US);
 
 	if (restart) {
 		guard_note.magic = GUARD_MAGIC;
@@ -328,13 +337,10 @@ static void drop_stuck(void *arg)
 		memcpy(guard_note.bda, chosen_bda, 6);
 	}
 	xSemaphoreGive(state_lock);
-	if (!stuck) {
-		return;
-	}
-	uart_say("evt stuck restart=%s", restart ? "yes" : "no");
 	if (restart) {
-		uart_link_flush();
-		esp_restart();
+		uart_say_and_restart("evt stuck restart=yes");
+	} else if (stuck) {
+		uart_say("evt stuck restart=no");
 	}
 }
 
@@ -506,6 +512,7 @@ static void ble_gatts_cb(esp_gatts_cb_event_t event, esp_gatt_if_t gatts_if, esp
 		if (conn == active_conn) {
 			active_conn = NO_CONN;
 			dropping_conn = NO_CONN;
+			esp_timer_stop(drop_timer);
 			peer_connected = false;
 			peer_secure = false;
 			interval_units = 0;

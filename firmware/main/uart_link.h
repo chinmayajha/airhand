@@ -12,8 +12,8 @@ typedef void (*uart_audio_tx_cb)(const uint8_t *pcm, uint16_t len, uint32_t samp
 
 void uart_link_init(const struct proto_ops *ops, uart_audio_tx_cb on_audio_tx);
 void uart_link_start(void);
-/* Waits until the UART has sent every byte written so far, as before a restart. */
-void uart_link_flush(void);
+/* Sends line, waits until the UART has sent it and restarts the board; nothing else goes out in between. */
+void uart_say_and_restart(const char *line);
 
 /* Thread-safe line writer (replies and evt lines); never interleaves with binary audio frames. */
 void uart_say(const char *fmt, ...);

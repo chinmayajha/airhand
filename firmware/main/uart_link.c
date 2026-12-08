@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "driver/uart.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -160,9 +161,14 @@ void uart_link_init(const struct proto_ops *ops, uart_audio_tx_cb on_audio_tx)
 	uart_flush_input(UART_PORT);
 }
 
-void uart_link_flush(void)
+void uart_say_and_restart(const char *line)
 {
+	/* The lock is never given back, so no audio frame can start after the line and be cut by the restart. */
+	xSemaphoreTake(tx_lock, portMAX_DELAY);
+	uart_write_bytes(UART_PORT, line, strlen(line));
+	uart_write_bytes(UART_PORT, "\n", 1);
 	uart_wait_tx_done(UART_PORT, pdMS_TO_TICKS(100));
+	esp_restart();
 }
 
 void uart_link_start(void)

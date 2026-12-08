@@ -94,9 +94,9 @@ Whatever the cause, the firmware stops the state from lasting. Code: `watch_drop
 
 ### What it does
 
-1. Before the board asks the controller to drop the connected host (`use`, `pair`, `forget`, `unpair`), it starts a timer.
+1. Before the board asks the controller to drop the connected host (`use`, `pair`, `forget`, `unpair`), it starts a timer. A second request while that drop is in progress keeps the first deadline.
 2. The disconnect event of that link stops the guard.
-3. When the timer ends first, the board sends `evt stuck restart=yes`, keeps the chosen host and the pairing state in RTC memory, waits until the UART has sent the event, and restarts (`esp_restart`).
+3. When the timer ends first, the board sends `evt stuck restart=yes`, keeps the chosen host and the pairing state in RTC memory, waits until the UART has sent the event, and restarts (`esp_restart`). From the event to the restart it holds the serial link, so no audio frame starts that the restart cuts.
 4. At boot the board reads the note (only after a software restart, and only with its magic number), chooses the same host again and gives `boot=guard` in `status`.
 5. The client sees the event, waits until the board answers again, sets the mode again (the board forgot it), and goes on. The boot ROM sends bytes at another baud rate, and these can look like the start of an audio frame that hides the next replies. When the board does not answer in `RESTART_WAIT_S`, the client opens the port again once. When the board does not answer after that either, the client raises `DongleLost`. When another host is connected, `use()` waits at least `GUARD_WAIT_S` (40 s), because the timer can run 35 s, and after a restart it gives the chosen host its full `wait_s` again.
 6. `Dongle.restarts` counts the guard restarts. When the chosen host does not connect after a restart, `use()` raises `HostUnavailable` with the reason `restarted`. When the board sends `evt stuck restart=no`, `use()` raises `HostUnavailable` with the reason `stuck` at once: only a restart by a person ends that state.
@@ -106,7 +106,7 @@ Whatever the cause, the firmware stops the state from lasting. Code: `watch_drop
 | Risk | What stops it |
 | --- | --- |
 | It fires on a drop that is slow but healthy. | A controller ends a drop by the link's supervision timeout at the latest, because a host that does not answer lets that timer run out. The guard waits for that timeout plus 3 s, and at least 5 s. The board reads the timeout from the connect event and from each parameter update. With no value it takes 32 s, the largest timeout LE allows. |
-| A late timer acts on a new link. | The disconnect event clears the drop that the timer watches, and the timer acts only while that drop is set. A new link that gets the same connection id is not touched. |
+| A late timer acts on a new link. | The disconnect event clears the drop that the timer watches and stops the timer. The timer acts only while a drop is set and its deadline has passed, so a timer callback that waited for the lock while a later drop started does nothing. A new link that gets the same connection id is not touched. |
 | It loops: restart, stuck, restart. | Only a drop that the client asked for starts the timer. Boot asks for no drop, and the drop of a host that the board turns away (the reject path in `ble_gatts_cb`) has no guard, so a host that connects again and again cannot make the board restart. A stuck drop within 60 s after a guard restart gives `evt stuck restart=no` and no restart: the known fault needs minutes on one host, so a second stuck drop that soon is a different fault, and a restart would not help. |
 | The host does not see what happened. | `evt stuck` goes out before the restart (the UART is flushed first), and `status` gives `boot=guard` after it. A client that missed the event can still read `boot`. |
 | The restart loses state. | The board forgets the mode, `audio rx`, the microphone ring and the results of earlier requests. The client sets the mode again. An open audio stream ends with `BoardRestarted`, and a request in progress raises `BoardRestarted` and is not sent again. |
