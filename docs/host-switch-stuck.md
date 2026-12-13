@@ -1,6 +1,6 @@
 # Open fault: the board stays on a host that it dropped
 
-Status: **open**. The cause is not known. This record holds everything that is known, so that the work can continue later without a new investigation. A guard that restarts the board out of the stuck state is written (see "The guard"). It is built, not flashed, and not proven on a board.
+Status: **open**. The cause is not known. This record holds everything that is known, so that the work can continue later without a new investigation. A guard that restarts the board out of the stuck state is in firmware 0.2.2 and later (see "The guard"). On the bench it fired in about half of the switches away from the iPhone, and the board recovered each time (see "Runs with two phones").
 
 Found on firmware 0.2.2 (ESP-IDF v5.5.6, original ESP32, Bluedroid, dual mode).
 
@@ -120,7 +120,7 @@ The guard is kept, for these reasons:
 
 1. The guard fires only during a host switch, a pairing, or a `forget` or `unpair` of the connected host. In each case the board drops the sound links of the old host anyway (`bt_audio_set_chosen`, `bt_audio_forget`, `bt_audio_unpair`). The restart takes nothing that the command did not already take.
 2. The new host must open its sound links from the start in both cases. The restart adds only the restart itself (about 2 s) before the keyboard link of the new host.
-3. In the measured runs, the slow sound links came after a restart of a board that the phone held at the time. The phone held old links that the restart cut. During a host switch the new host held no link to the board, so it has no old link to let go. Whether the deaf voice channel also comes to a phone that held no link is not known. Step 3 of the test run for the guard tests it.
+3. In the measured runs, the slow sound links came after a restart of a board that the phone held at the time. The phone held old links that the restart cut. During a host switch the new host held no link to the board, so it has no old link to let go. In the run with two phones, an assistant session on the iPhone worked after each of the two guard restarts, so the deaf voice channel did not come to a phone that held no link.
 4. Without the guard the board stays stuck until a person restarts it. That is also a restart, after a longer time, and it needs a person.
 
 The other recoveries are not proven either: a second disconnect call does nothing on a link that is already in `LST_DISCONNECTING`, and a restart of only the controller needs the whole stack to stop and start, which is more code and is not tested. If a bench test shows that the controller alone can recover, that can replace the restart.
@@ -156,7 +156,7 @@ One tap on the **airhand HID** row in Settings > Bluetooth connected it. The med
 - Each switch ended with the HID link on the phone that was asked for: 1 s to 14 s.
 - The guard restarted the board in some switches away from the iPhone: 2 of 4 in the run on firmware 0.2.3. Each time the board came back and the switch ended as asked. No switch needed a person.
 - The Android phone brought up both sound links in 1 s to 10 s after its HID link.
-- The iPhone brought up its hands-free link in 2 s to 31 s. Its media link came up in 5 s to 52 s, and in 2 of 4 switches of the last run it was not up after 70 s. A client that needs the iPhone's sound directly after a switch must wait for `a2dp` and `hfp` in `audio status`.
+- The iPhone brought up its hands-free link in 2 s to 31 s. Its media link came up in 5 s to 52 s, and in 2 of 4 switches of the last run it was not up after 70 s. A client that needs the iPhone's sound directly after a switch must wait for `a2dp` and `hfp` in `audio status`, with a time limit, because the media link can stay down. The `peer` field shows which host holds the links.
 - After the two guard restarts of the last run, an assistant session on the iPhone worked: the board got the question and the answer.
 
 ## How to get the stack log

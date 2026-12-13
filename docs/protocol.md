@@ -63,7 +63,7 @@ The serial link has no flow control, so a byte can be lost. Both readers handle 
 
 - A frame with a bad header or a bad checksum costs that frame only. The reader gives the bytes that it took for the frame back to its state machine, so a command line or a good frame inside them is found.
 - After a broken frame, and after bytes that are not text, the reader accepts only a line that starts with an id and a verb (or `evt`) until the next good line or frame. Thus payload bytes never run as a command.
-- A client that gets no reply asks `result <id>`. `err unknown id` says that the board did not get the line whole. The Python client then sends a read (`status`, `audio status`, `hosts`, `host`, `version`) one more time. It does not send an action again, because a line with a damaged id can still run.
+- A client that gets no reply asks `result <id>`. `err unknown id` says that the board has no result for that id: the line did not arrive, or it arrived with a damaged id. The Python client then sends a command that changes nothing when it runs two times (`status`, `audio status`, `audio rx`, `hosts`, `host`) one more time. It does not send an action again, because a line with a damaged id can still run.
 
 ## Binary audio frames
 
