@@ -132,6 +132,17 @@ The other recoveries are not proven either: a second disconnect call does nothin
 3. Right after step 2, run one assistant session on the new host, as in step 4 of the test run in [audio-after-restart.md](audio-after-restart.md). Pass: the assistant answers. Fail: the restart left the new host with a deaf voice channel; then weigh the restart again.
 4. Ten host switches on links that are seconds old. Pass: each works, and `uptime_s` grows across all ten (no restart).
 
+### The first run of the guard on a board (2026-12-13)
+
+One run, with an iPhone connected for 16 minutes and the second paired host out of range.
+
+1. `use` of the absent host: the iPhone did not leave. The guard restarted the board after about 25 s. `status` then gave `boot=guard`, and `Dongle.use` raised `HostUnavailable` with the restart in its text, 40 s after the call. `Dongle.restarts` was 1.
+2. `use` of the iPhone, and then `use any`: the board gave `evt ready adv=on`. The iPhone did not connect in 3 minutes, and the board showed no connect event.
+3. A restart of the board by its reset line (`boot=power`): the same.
+4. A restart of the iPhone, with its Bluetooth settings open afterwards: Bluetooth was on, both rows of the board showed "Not Connected", and the board showed no connect event in 40 s.
+
+So the guard does its work for the board: the client gets an answer and the board accepts commands again. It does not bring the iPhone back. After this fault the iPhone makes no connect attempt, and a restart of the iPhone does not change that. Not known: whether a tap on the board's row in the Bluetooth settings connects it, or the phone must forget the board and pair again. In the minute after the guard restart the board had the absent host as its chosen host, so it turned the iPhone away each time the iPhone came back; whether that is what stops the iPhone is not known either.
+
 ## How to get the stack log
 
 The release firmware has all logs off, because the serial port carries the airhand protocol. For a debug build:
