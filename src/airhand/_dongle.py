@@ -824,7 +824,11 @@ class Dongle:
                 if link is None:
                     return
                 try:
-                    demux.feed(link.read(link.in_waiting or 1))
+                    chunk = link.read(link.in_waiting or 1)
+                    if chunk:
+                        demux.feed(chunk)
+                    else:
+                        demux.flush()
                 except OSError as exc:
                     self._fail_reader(exc)
                     return

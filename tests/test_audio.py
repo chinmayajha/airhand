@@ -70,6 +70,90 @@ def test_frame_demux_drops_corrupt_crc_and_resyncs():
     assert frames == [(CHAN_HFP_RX, 8000, 1, b"\xaa\xbb")]
 
 
+@pytest.mark.parametrize("drop_at", [0, 1, 2, 3, 4, 5, 6 + 10, 6 + 19, 6 + 20, "two_payload"])
+def test_stream_demux_recovers_lines_and_frames_after_dropped_byte(drop_at):
+    lines: list[str] = []
+    frames: list[tuple[int, int, int, bytes]] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+
+    sample = encode_frame(CHAN_HFP_RX, 16000, 1, b"\x10\x20" * 10)
+    broken = sample[:10] + sample[12:] if drop_at == "two_payload" else sample[:drop_at] + sample[drop_at + 1 :]
+    good_pcm = b"\xaa\xbb" * 10
+    good = encode_frame(CHAN_HFP_RX, 16000, 1, good_pcm)
+
+    demux.feed(broken + b"5 ok conn=yes\nevt a2dp=streaming\n" + good)
+
+    assert lines == ["5 ok conn=yes", "evt a2dp=streaming"]
+    assert frames == [(CHAN_HFP_RX, 16000, 1, good_pcm)]
+
+
+@pytest.mark.parametrize("drop_count", [1, 2])
+def test_stream_demux_recovers_good_frame_adjacent_to_broken_frame(drop_count):
+    lines: list[str] = []
+    frames: list[tuple[int, int, int, bytes]] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+
+    sample = encode_frame(CHAN_HFP_RX, 16000, 1, b"\x10\x20" * 10)
+    broken = sample[:10] + sample[10 + drop_count :]
+    good_pcm = b"\xcc\xdd" * 10
+    good = encode_frame(CHAN_HFP_RX, 16000, 1, good_pcm)
+
+    demux.feed(broken + good)
+
+    assert lines == []
+    assert frames == [(CHAN_HFP_RX, 16000, 1, good_pcm)]
+
+
+def test_stream_demux_handles_nested_sync_ascii_crc_and_inflated_length():
+    lines: list[str] = []
+    frames: list[tuple[int, int, int, bytes]] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+
+    # 1. Corrupt CRC 0x52 ('R') + payload with binary command-like bytes must not emit '5' or corrupt '6 ok'.
+    bad_crc = bytearray(encode_frame(CHAN_HFP_RX, 16000, 1, b"\xf6\xff5\n"))
+    bad_crc[-1] = ord("R")
+    # 2. Nested false sync bytes inside an even-length broken frame, UTF-8 lead in sliding window, and a real line.
+    nested = encode_frame(
+        CHAN_HFP_RX,
+        16000,
+        1,
+        b"\x10\x20" * 4 + b"\xff\xfe\x02\x01\x04\x00\x01\x02\x03\x04\x99" + b"\xe2\x80\x99" + b"A" * 298,
+    )
+    good = encode_frame(CHAN_HFP_RX, 8000, 1, b"\x11\x22")
+    # 3. Inflated length stalled until flush().
+    inflated = bytes((0xFF, 0xFE, CHAN_HFP_RX, 1, 0x00, 0x04)) + b"8 ok name=Chinmay\xe2\x80\x99s\n"
+    # 4. Stray UTF-8 lead byte after a broken frame, lone trailing 0xFF flushed on idle, then clean overlong line.
+    short_broken = encode_frame(CHAN_HFP_RX, 16000, 1, b"\x01\x02\x03\x04")[:-1]
+    overlong = b"11 ok " + b"x" * 300 + b"\n"
+
+    demux.feed(bytes(bad_crc) + b"6 ok\n" + nested[:10] + nested[11:] + b"7 ok\n" + good + inflated)
+    demux.flush()
+    demux.feed(short_broken + b"\xc39 ok\n\xff")
+    demux.flush()
+    demux.feed(b"10 ok\n" + overlong)
+
+    assert lines[:-1] == ["6 ok", "7 ok", "8 ok name=Chinmay’s", "9 ok", "10 ok"]
+    assert lines[-1].startswith("11 ok ") and len(lines[-1]) == 256
+    assert frames == [(CHAN_HFP_RX, 8000, 1, b"\x11\x22")]
+
+
+def test_dongle_recovers_status_and_audio_after_corrupt_frames_from_board(plugged):
+    fake = plugged(hfp_state="audio")
+    good_pcm = _sine_pcm(440.0, 16000, 0.02, channels=1)
+    broken = encode_frame(CHAN_HFP_RX, 16000, 1, b"\x10\x20" * 20)
+    broken = broken[:10] + broken[11:]
+    with Dongle(port=fake.port) as dongle, dongle.stream_audio(source="hfp") as chunks:
+        fake._write(broken)
+        assert dongle.status()["conn"] == "yes"
+        fake._write(bytes((0xFF, 0xFE, CHAN_HFP_RX, 1, 0x00, 0x04)))
+        assert dongle.status()["conn"] == "yes"
+        fake.inject_audio(good_pcm, sample_rate=16000, channels=1, source="hfp")
+        got = bytearray()
+        while len(got) < len(good_pcm):
+            got.extend(next(chunks).pcm)
+    assert bytes(got) == good_pcm
+
+
 def test_audio_clip_wav_roundtrip_and_resample(tmp_path):
     pcm_stereo = _sine_pcm(440.0, 44100, 0.1, channels=2)
     clip = AudioClip(pcm_stereo, sample_rate=44100, channels=2)

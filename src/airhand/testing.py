@@ -140,6 +140,7 @@ class FakeDongle:
         demux = StreamDemux(on_line=self._answer, on_frame=self._on_frame, channels=frozenset({CHAN_HFP_TX}))
         while not self._stop.is_set():
             if not select.select([self._master], [], [], 0.05)[0]:
+                demux.flush()
                 continue
             chunk = os.read(self._master, 4096)
             if chunk:

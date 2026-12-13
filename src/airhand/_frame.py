@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import io
+import re
 import struct
 import sys
 import wave
@@ -26,6 +27,18 @@ RATES = (8000, 16000, 22050, 24000, 32000, 44100, 48000)
 _RATE_TO_CODE = {hz: i for i, hz in enumerate(RATES)}
 _STEREO_BIT = 0x10
 _META_BITS = 0x0F | _STEREO_BIT
+_UTF8_LEADS = {
+    **dict.fromkeys(range(0xC2, 0xE0), (1, 0x80, 0xBF)),
+    0xE0: (2, 0xA0, 0xBF),
+    **dict.fromkeys(range(0xE1, 0xED), (2, 0x80, 0xBF)),
+    0xED: (2, 0x80, 0x9F),
+    **dict.fromkeys(range(0xEE, 0xF0), (2, 0x80, 0xBF)),
+    0xF0: (3, 0x90, 0xBF),
+    **dict.fromkeys(range(0xF1, 0xF4), (3, 0x80, 0xBF)),
+    0xF4: (3, 0x80, 0x8F),
+}
+_UTF8_LEAD_TABLE = tuple(_UTF8_LEADS.get(i) for i in range(256))
+_RESYNC_LINE_RE = re.compile(rb"(?:evt [a-z]|(?<![0-9])[0-9]{1,10} [a-z]+(?: |$)).*")
 _CRC_TABLE = tuple(
     (lambda v: [v := ((v << 1) ^ 0x07) & 0xFF if (v & 0x80) else (v << 1) & 0xFF for _ in range(8)][-1])(i)
     for i in range(256)
@@ -84,61 +97,131 @@ class StreamDemux:
         self._channels = channels
         self._state = 0  # 0=text, 1=sync1, 2=header, 3=payload
         self._line = bytearray()
-        self._hdr = bytearray()
-        self._payload = bytearray()
+        self._resync = False
+        self._utf8_need = 0
+        self._utf8_lo = 0x80
+        self._utf8_hi = 0xBF
+        self._frame = bytearray()
         self._want = 0
 
     def feed(self, data: bytes) -> None:
         for b in data:
-            self._step(b)
+            if self._step(b, replaying=False):
+                self._replay_pending()
 
-    def _step(self, b: int) -> None:
+    def flush(self) -> None:
+        while self._state in (2, 3):
+            self._replay_pending()
+        if self._state == 1:
+            self._state = 0
+            self._enter_resync()
+
+    def _enter_resync(self) -> None:
+        self._resync = True
+        self._line.clear()
+        self._utf8_need = 0
+
+    def _replay_pending(self) -> None:
+        pending = bytes(self._frame)
+        pos = 0
+        self._state = 0
+        self._enter_resync()
+        while pos < len(pending):
+            b = pending[pos]
+            pos += 1
+            if self._step(b, replaying=pos < len(pending)):
+                # _frame started after 0xFF 0xFE, so len(_frame) <= pos - 2 and pending strictly shrinks.
+                pending = bytes(self._frame) + pending[pos:]
+                pos = 0
+                self._state = 0
+                self._enter_resync()
+
+    def _step(self, b: int, *, replaying: bool) -> bool:
         if self._state == 0:
-            self._step_text(b)
-        elif self._state == 1:
-            self._step_sync1(b)
-        elif self._state == 2:
-            self._step_header(b)
-        else:
-            self._step_payload(b)
+            self._step_text(b, replaying=replaying)
+            return False
+        if self._state == 1:
+            self._step_sync1(b, replaying=replaying)
+            return False
+        if self._state == 2:
+            return self._step_header(b)
+        return self._step_payload(b)
 
-    def _step_text(self, b: int) -> None:
+    def _step_text(self, b: int, *, replaying: bool) -> None:
+        if self._utf8_need:
+            if self._step_continuation(b):
+                return
+            self._enter_resync()
         if b == SYNC0:
             self._line.clear()
+            self._utf8_need = 0
             self._state = 1
-            return
-        if b == 0x0D:
-            return
-        if b == 0x0A:
-            line = self._line.decode("utf-8", errors="replace").strip()
-            self._line.clear()
-            self._on_line(line)
-            return
-        if len(self._line) < LINE_MAX:
-            self._line.append(b)
+        elif b == 0x0A:
+            self._emit_line(replaying=replaying)
+        elif b != 0x0D:
+            self._step_lead(b)
 
-    def _step_sync1(self, b: int) -> None:
+    def _step_continuation(self, b: int) -> bool:
+        if not (self._utf8_lo <= b <= self._utf8_hi):
+            return False
+        self._append_line(b)
+        self._utf8_need -= 1
+        if self._utf8_need:
+            self._utf8_lo, self._utf8_hi = 0x80, 0xBF
+        return True
+
+    def _step_lead(self, b: int) -> None:
+        if 0x20 <= b <= 0x7E:
+            self._append_line(b)
+            return
+        spec = _UTF8_LEAD_TABLE[b]
+        if spec is None:
+            self._enter_resync()
+            return
+        self._utf8_need, self._utf8_lo, self._utf8_hi = spec
+        self._append_line(b)
+
+    def _append_line(self, b: int) -> None:
+        if len(self._line) == LINE_MAX:
+            if not self._resync:
+                return
+            drop = 1
+            while drop < len(self._line) and (self._line[drop] & 0xC0) == 0x80:
+                drop += 1
+            del self._line[:drop]
+        self._line.append(b)
+
+    def _emit_line(self, *, replaying: bool) -> None:
+        raw = bytes(self._line)
+        self._line.clear()
+        if self._resync:
+            match = _RESYNC_LINE_RE.search(raw)
+            if match is None:
+                return
+            raw = match.group(0)
+            if not replaying:
+                self._resync = False
+        self._on_line(raw.decode("utf-8", errors="replace").strip())
+
+    def _step_sync1(self, b: int, *, replaying: bool) -> None:
         if b == SYNC1:
-            self._hdr.clear()
+            self._frame.clear()
             self._state = 2
         elif b != SYNC0:
             self._state = 0
-            self._step_text(b)
+            self._enter_resync()
+            self._step_text(b, replaying=replaying)
 
-    def _step_header(self, b: int) -> None:
-        self._hdr.append(b)
-        if len(self._hdr) < 4:
-            return
-        chan, meta, length = struct.unpack("<BBH", self._hdr)
+    def _step_header(self, b: int) -> bool:
+        self._frame.append(b)
+        if len(self._frame) < 4:
+            return False
+        chan, meta, length = struct.unpack("<BBH", self._frame)
         if not self._valid_header(chan, meta, length):
-            # Noise, such as boot ROM bytes at another baud rate: the bytes after the sync can start a line.
-            self._state = 0
-            for byte in bytes(self._hdr):
-                self._step(byte)
-            return
-        self._want = length
-        self._payload.clear()
+            return True
+        self._want = 4 + length
         self._state = 3
+        return False
 
     def _valid_header(self, chan: int, meta: int, length: int) -> bool:
         rate, channels = decode_meta(meta)
@@ -146,14 +229,17 @@ class StreamDemux:
             return False
         return chan not in PCM_CHANS or length % (2 * channels) == 0
 
-    def _step_payload(self, b: int) -> None:
-        if len(self._payload) < self._want:
-            self._payload.append(b)
-            return
-        self._state = 0
-        if crc8(self._hdr + self._payload) == b:
-            rate, channels = decode_meta(self._hdr[1])
-            self._on_frame(self._hdr[0], rate, channels, bytes(self._payload))
+    def _step_payload(self, b: int) -> bool:
+        self._frame.append(b)
+        if len(self._frame) <= self._want:
+            return False
+        if crc8(memoryview(self._frame)[:-1]) == b:
+            rate, channels = decode_meta(self._frame[1])
+            self._state = 0
+            self._resync = False
+            self._on_frame(self._frame[0], rate, channels, bytes(self._frame[4:-1]))
+            return False
+        return True
 
 
 @dataclass(frozen=True)
