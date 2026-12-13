@@ -29,6 +29,7 @@ class FakeDongle:
         host_connected: bool = True,
         unencrypted_replies: int = 0,
         swallow: Iterable[str] = (),
+        lose: Iterable[str] = (),
         silent_after: int | None = None,
         echo: bool = False,
         firmware: str = f"{FIRMWARE} 0.2.2",
@@ -50,6 +51,7 @@ class FakeDongle:
         self.host_connected = host_connected
         self.unencrypted_replies = unencrypted_replies
         self.swallow = set(swallow)
+        self.lose = set(lose)
         self.silent_after = silent_after
         self.echo = echo
         self.firmware = firmware
@@ -154,6 +156,9 @@ class FakeDongle:
             return
         request_id, command, *rest = parts
         if self._down.is_set():
+            return
+        if command in self.lose:
+            self.lose.discard(command)
             return
         words = _parse_words(command, rest)
         if command not in {"version", "result", "mode"}:
