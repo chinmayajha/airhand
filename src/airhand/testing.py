@@ -138,13 +138,19 @@ class FakeDongle:
 
     def _serve(self) -> None:
         demux = StreamDemux(on_line=self._answer, on_frame=self._on_frame, channels=frozenset({CHAN_HFP_TX}))
+        idle_reads = 0
         while not self._stop.is_set():
-            if not select.select([self._master], [], [], 0.05)[0]:
-                demux.flush()
+            if select.select([self._master], [], [], 0.02)[0]:
+                idle_reads = 0
+                chunk = os.read(self._master, 4096)
+                if chunk:
+                    demux.feed(chunk)
                 continue
-            chunk = os.read(self._master, 4096)
-            if chunk:
-                demux.feed(chunk)
+            idle_reads += 1
+            # As the firmware: a frame that stops in the middle is dropped after five reads of 20 ms with no byte.
+            if idle_reads >= 5:
+                idle_reads = 0
+                demux.flush()
 
     def _on_frame(self, _chan: int, _sample_rate: int, _channels: int, payload: bytes) -> None:
         self.tx_audio.extend(payload)
