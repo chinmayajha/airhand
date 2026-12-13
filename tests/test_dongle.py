@@ -89,6 +89,18 @@ def test_a_lost_reply_is_recovered_without_tapping_twice(plugged):
     assert fake.commands == [("tap", "0.5000", "0.5000")]
 
 
+def test_a_read_that_the_board_never_got_is_sent_again(plugged):
+    fake = plugged(lose={"status"})
+    assert Dongle(port=fake.port).status()["conn"] == "yes"
+
+
+def test_an_action_that_the_board_may_have_run_is_not_sent_again(plugged):
+    fake = plugged(lose={"tap"})
+    with pytest.raises(Refused, match="unknown id"):
+        Dongle(port=fake.port).tap(0.5, 0.5)
+    assert fake.commands == []
+
+
 def test_a_silent_dongle_is_reported_lost(plugged):
     fake = plugged(silent_after=0)
     with pytest.raises(DongleLost):
