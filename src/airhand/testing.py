@@ -32,7 +32,7 @@ class FakeDongle:
         lose: Iterable[str] = (),
         silent_after: int | None = None,
         echo: bool = False,
-        firmware: str = f"{FIRMWARE} 0.2.3",
+        firmware: str = f"{FIRMWARE} 0.2.4",
         mode: str = "pointer",
         hosts: Iterable[tuple[str, str]] = (),
         a2dp_state: str = "connected",
