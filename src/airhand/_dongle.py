@@ -773,8 +773,8 @@ class Dongle:
         if reply is None and recover and not self._restarting.is_set():
             recovery_id = self._send(("result", str(request_id)))
             reply = self._wait_reply(recovery_id, REPLY_WAIT_S)
-            if reply == ("err", "unknown id") and _reads(words):
-                # The line did not arrive whole. A line with a damaged id can still run, so only a read goes again.
+            if reply == ("err", "unknown id") and _repeatable(words):
+                # No result for the id. A line with a damaged id can still run, so an action does not go again.
                 reply = self._wait_reply(self._send(words), wait_s)
         return reply
 
@@ -943,8 +943,8 @@ def _push_audio_chunk(stream: _Receiver, clip: AudioClip | LinkEvent) -> None:
         stream.queue.put_nowait(clip)
 
 
-def _reads(words: tuple[str, ...]) -> bool:
-    return words[0] in {"status", "hosts", "host", "version"} or words[:2] == ("audio", "status")
+def _repeatable(words: tuple[str, ...]) -> bool:
+    return words[0] in {"status", "hosts", "host"} or words[:2] in {("audio", "status"), ("audio", "rx")}
 
 
 def _drop_count(status: dict[str, str], key: str) -> int:
