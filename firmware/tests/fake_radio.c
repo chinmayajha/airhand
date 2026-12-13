@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <util.h>
@@ -294,7 +295,21 @@ int main(int argc, char **argv)
 	printf("%s\n", name);
 	fflush(stdout);
 	for (;;) {
-		ssize_t n = read(master_fd, chunk, sizeof(chunk));
+		fd_set rfds;
+		struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+
+		FD_ZERO(&rfds);
+		FD_SET(master_fd, &rfds);
+		int ready_fd = select(master_fd + 1, &rfds, NULL, NULL, &tv);
+
+		if (ready_fd == 0) {
+			frame_demux_flush(&demux);
+			continue;
+		}
+		if (ready_fd < 0 && errno == EINTR) {
+			continue;
+		}
+		ssize_t n = ready_fd > 0 ? read(master_fd, chunk, sizeof(chunk)) : -1;
 
 		if (n <= 0) {
 			pthread_mutex_lock(&q_lock);

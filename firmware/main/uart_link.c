@@ -129,13 +129,18 @@ static void uart_rx_task(void *arg)
 	(void)arg;
 	static struct frame_demux demux;
 	uint8_t chunk[RX_READ_CHUNK];
+	unsigned int idle_ticks = 0;
 
 	frame_demux_init(&demux, on_line, on_frame, NULL);
 	for (;;) {
 		int n = uart_read_bytes(UART_PORT, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
 
 		if (n > 0) {
+			idle_ticks = 0;
 			frame_demux_feed(&demux, chunk, (size_t)n);
+		} else if (++idle_ticks >= 5u) {
+			idle_ticks = 0;
+			frame_demux_flush(&demux);
 		}
 	}
 }

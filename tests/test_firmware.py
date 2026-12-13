@@ -1,5 +1,6 @@
 import os
 import shutil
+import struct
 import subprocess
 import threading
 import time
@@ -9,6 +10,7 @@ import pytest
 from serial import Serial
 
 from airhand import BUTTONS, KEYS, MEDIA, MODIFIERS, Dongle, Host, HostUnavailable, Refused, Unsupported
+from airhand._frame import CHAN_HFP_RX, CHAN_HFP_TX, StreamDemux, encode_frame
 
 FIRMWARE = Path(__file__).resolve().parent.parent / "firmware"
 VERSION = ".".join(
@@ -317,3 +319,117 @@ def test_c_call_commands_reach_the_host_and_refuse_a_bad_number(serve):
             with pytest.raises(Refused) as bad:
                 refused()
             assert bad.value.reason == "bad args"
+
+
+def _read_until_line(link: Serial, expected_prefix: bytes, timeout_s: float = 1.0) -> tuple[list[str], list[tuple]]:
+    lines: list[str] = []
+    frames: list[tuple] = []
+    demux = StreamDemux(on_line=lines.append, on_frame=lambda ch, rate, chs, data: frames.append((ch, rate, chs, data)))
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        chunk = link.read(link.in_waiting or 1)
+        if chunk:
+            demux.feed(chunk)
+            if any(line.encode().startswith(expected_prefix) for line in lines):
+                return lines, frames
+    return lines, frames
+
+
+@pytest.mark.parametrize("drop_at", [0, 1, 2, 3, 4, 5, 6 + 240, 6 + 479, 6 + 480])
+def test_c_demux_delivers_command_lines_after_a_broken_frame(serve, drop_at):
+    radio = serve()
+    frame = encode_frame(CHAN_HFP_TX, 16000, 1, b"\x10\x20" * 240)
+    broken = frame[:drop_at] + frame[drop_at + 1 :]
+    with Serial(radio.port, timeout=0.05) as link:
+        link.write(broken + b"7 status\n8 version\n")
+        lines, _ = _read_until_line(link, b"8 ok ")
+    assert "7 ok conn=yes sec=2" in lines
+    assert f"8 ok airhand {VERSION} id=HOST" in lines
+
+
+def test_c_demux_recovers_after_long_printable_payload_and_nested_sync(serve):
+    radio = serve()
+    long_ascii = encode_frame(CHAN_HFP_TX, 16000, 1, b"\xe2\x80\x99" + b"A" * 477)
+    nested_payload = b"\x10\x20" * 10 + b"\xff\xfe\x03\x01\x04\x00\xaa\xbb\xcc\xdd\xee" + b"\x10" + b"\x10\x20" * 10
+    nested = encode_frame(CHAN_HFP_TX, 16000, 1, nested_payload)
+    short_broken = encode_frame(CHAN_HFP_TX, 16000, 1, b"\x01\x02\x03\x04")[:-1]
+    good_pcm = b"\x22\x33" * 240
+    good = encode_frame(CHAN_HFP_TX, 16000, 1, good_pcm)
+    with Serial(radio.port, timeout=0.05) as link:
+        link.write(b"1 audio rx hfp\n")
+        assert _read_until_line(link, b"1 ok")[0] == ["1 ok"]
+
+        link.write(long_ascii[1:] + b"6 status\n")
+        assert "6 ok conn=yes sec=2" in _read_until_line(link, b"6 ok ")[0]
+
+        link.write(nested[:10] + nested[11:] + b"7 status\n" + good + b"8 version\n")
+        lines, frames = _read_until_line(link, b"8 ok ")
+        link.write(short_broken + b"\xc39 status\n")
+        lines_stray, _ = _read_until_line(link, b"9 ok ")
+    assert "7 ok conn=yes sec=2" in lines
+    assert "9 ok conn=yes sec=2" in lines_stray
+    assert frames == [(CHAN_HFP_RX, 16000, 1, good_pcm)]
+
+
+def test_c_demux_recovers_after_corrupt_ascii_crc_and_inflated_length(serve):
+    radio = serve()
+    # Flipping CRC 0xAD of b"\x01\x02\x03\x04" gives 0x52 ('R'), which precedes "7 status\n" if replayed.
+    bad_crc = bytearray(encode_frame(CHAN_HFP_TX, 16000, 1, b"\x01\x02\x03\x04"))
+    bad_crc[-1] ^= 0xFF
+    small = encode_frame(CHAN_HFP_TX, 16000, 1, b"\x01\x02\x03\x04")
+    # Dropping len_hi (0x00) turns length into 0x0104 (260), longer than the bytes that follow.
+    inflated = small[:5] + small[6:]
+    with Serial(radio.port, timeout=0.05) as link:
+        link.write(bytes(bad_crc) + b"6 status\n")
+        lines1, _ = _read_until_line(link, b"6 ok ")
+        assert "6 ok conn=yes sec=2" in lines1
+
+        link.write(inflated + b"7 status\n")
+        lines2, _ = _read_until_line(link, b"7 ok ")
+        assert "7 ok conn=yes sec=2" in lines2
+
+
+@pytest.mark.parametrize("broken_kind", ["drop_len_hi", "drop_one_payload", "drop_two_payload"])
+def test_c_demux_preserves_a_good_frame_and_line_after_a_broken_frame(serve, broken_kind):
+    radio = serve()
+    good_pcm = b"\x22\x33" * 240
+    good = encode_frame(CHAN_HFP_TX, 16000, 1, good_pcm)
+    sample = encode_frame(CHAN_HFP_TX, 16000, 1, b"\x10\x20" * 240)
+    if broken_kind == "drop_len_hi":
+        # Dropping len_hi (0x00) turns len into 0x0104 (260), swallowing the start of the good frame.
+        small = encode_frame(CHAN_HFP_TX, 16000, 1, b"\x01\x02\x03\x04")
+        broken = small[:5] + small[6:]
+    elif broken_kind == "drop_one_payload":
+        broken = sample[:10] + sample[11:]
+    else:
+        broken = sample[:10] + sample[12:]
+
+    with Serial(radio.port, timeout=0.05) as link:
+        link.write(b"1 audio rx hfp\n")
+        lines_init, _ = _read_until_line(link, b"1 ok")
+        assert lines_init == ["1 ok"]
+
+        link.write(broken + good + b"9 status\n")
+        lines, frames = _read_until_line(link, b"9 ok ")
+    assert "9 ok conn=yes sec=2" in lines
+    assert frames == [(CHAN_HFP_RX, 16000, 1, good_pcm)]
+
+
+@pytest.mark.parametrize(
+    "pcm",
+    [
+        struct.pack("<2h", -10, 0x0A35),  # \xf6\xff5\n
+        struct.pack("<3h", -10, 53, 0x0A00),  # \xf6\xff5\x00\x00\n
+        struct.pack("<3h", -10, 0x3435, 0x0A37),  # \xf6\xff547\n (Home usage in v1)
+    ],
+)
+@pytest.mark.parametrize("drop_at", [0, 6])
+def test_c_demux_does_not_run_binary_payload_as_a_command(serve, pcm, drop_at):
+    radio = serve()
+    frame = encode_frame(CHAN_HFP_TX, 16000, 1, pcm)
+    broken = frame[:drop_at] + frame[drop_at + 1 :]
+    with Serial(radio.port, timeout=0.05) as link:
+        link.write(broken + b"7 status\n8 status\n")
+        lines, _ = _read_until_line(link, b"8 ok ")
+    assert radio.reports() == []
+    assert "7 ok conn=yes sec=2" in lines

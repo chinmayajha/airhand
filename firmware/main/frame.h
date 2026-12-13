@@ -20,6 +20,7 @@
 #define FRAME_HEADER_LEN  6u
 #define FRAME_OVERHEAD    7u
 #define FRAME_MAX_PAYLOAD 1024u
+#define FRAME_BUF_SIZE    (4u + FRAME_MAX_PAYLOAD + 1u)
 
 enum frame_chan {
 	FRAME_CHAN_HFP_RX  = 2,
@@ -54,11 +55,13 @@ struct frame_demux {
 	enum frame_demux_state state;
 	char line[FRAME_LINE_MAX + 1];
 	size_t line_len;
-	uint8_t hdr[4]; /* chan, meta, len_lo, len_hi */
-	uint8_t hdr_pos;
-	uint8_t payload[FRAME_MAX_PAYLOAD];
+	bool resync;
+	uint8_t utf8_need;
+	uint8_t utf8_lo;
+	uint8_t utf8_hi;
+	uint8_t frame[FRAME_BUF_SIZE]; /* hdr[0..3], payload[4..4+len-1], crc[4+len] */
+	uint16_t frame_pos;
 	uint16_t payload_len;
-	uint16_t payload_pos;
 	frame_line_cb on_line;
 	frame_audio_cb on_frame;
 	void *ctx;
@@ -66,5 +69,6 @@ struct frame_demux {
 
 void frame_demux_init(struct frame_demux *d, frame_line_cb on_line, frame_audio_cb on_frame, void *ctx);
 void frame_demux_feed(struct frame_demux *d, const uint8_t *data, size_t len);
+void frame_demux_flush(struct frame_demux *d);
 
 #endif
