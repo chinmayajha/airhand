@@ -56,6 +56,15 @@ Positions are fractions of the screen from `0.0000` to `1.0000`, with `0 0` at t
 | `call end` | | Ends the active call or rejects the incoming one. |
 | `call tones` | `<digits>` | Sends keypad tones (0-9, `*`, `#`, A-D) into the active call. Every `call` command replies `err not connected` if HFP is idle. |
 
+
+### A byte lost on the wire
+
+The serial link has no flow control, so a byte can be lost. Both readers handle that:
+
+- A frame with a bad header or a bad checksum costs that frame only. The reader gives the bytes that it took for the frame back to its state machine, so a command line or a good frame inside them is found.
+- After a broken frame, and after bytes that are not text, the reader accepts only a line that starts with an id and a verb (or `evt`) until the next good line or frame. Thus payload bytes never run as a command.
+- A client that gets no reply asks `result <id>`. `err unknown id` says that the board did not get the line whole. The Python client then sends a read (`status`, `audio status`, `hosts`, `host`, `version`) one more time. It does not send an action again, because a line with a damaged id can still run.
+
 ## Binary audio frames
 
 ```

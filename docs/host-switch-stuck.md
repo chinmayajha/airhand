@@ -143,6 +143,22 @@ One run, with an iPhone connected for 16 minutes and the second paired host out 
 
 So the guard does its work for the board: the client gets an answer and the board accepts commands again. It does not bring the iPhone back. After this fault the iPhone makes no connect attempt, and a restart of the iPhone does not change that. Not known: whether a tap on the board's row in the Bluetooth settings connects it, or the phone must forget the board and pair again. In the minute after the guard restart the board had the absent host as its chosen host, so it turned the iPhone away each time the iPhone came back; whether that is what stops the iPhone is not known either.
 
+### What brings the iPhone back (2026-12-13)
+
+The iPhone's own Bluetooth log showed the cause of step 2. The iPhone saw the advert of the board (`airhand HID`) and made no connect attempt: after the board refused it, the iPhone stopped its automatic connect to the board's HID side.
+
+One tap on the **airhand HID** row in Settings > Bluetooth connected it. The media link and the hands-free link followed with no other action. The phone did not have to forget the board.
+
+### Runs with two phones (2026-12-14)
+
+22 switches between an iPhone and an Android phone, with `use` and the address of the other phone each time: 14 on firmware 0.2.2 and 8 on firmware 0.2.3.
+
+- Each switch ended with the HID link on the phone that was asked for: 1 s to 14 s.
+- The guard restarted the board in some switches away from the iPhone: 2 of 4 in the run on firmware 0.2.3. Each time the board came back and the switch ended as asked. No switch needed a person.
+- The Android phone brought up both sound links in 1 s to 10 s after its HID link.
+- The iPhone brought up its hands-free link in 2 s to 31 s. Its media link came up in 5 s to 52 s, and in 2 of 4 switches of the last run it was not up after 70 s. A client that needs the iPhone's sound directly after a switch must wait for `a2dp` and `hfp` in `audio status`.
+- After the two guard restarts of the last run, an assistant session on the iPhone worked: the board got the question and the answer.
+
 ## How to get the stack log
 
 The release firmware has all logs off, because the serial port carries the airhand protocol. For a debug build:
