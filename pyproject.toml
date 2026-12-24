@@ -30,6 +30,7 @@ airhand = "airhand._cli:main"
 [project.urls]
 Homepage = "https://github.com/chinmayajha/airhand"
 Issues = "https://github.com/chinmayajha/airhand/issues"
+Author = "https://chinmayjha.com"
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.6"]
